@@ -6,6 +6,7 @@
     <link rel="stylesheet" href="/src/styles.css" />
     <title>Palabre</title>
     <script type="module" src="/src/main.ts"></script>
+    <script type="module" src="/src/talk.ts"></script>
   </head>
   <body>
     <header class="topbar" data-tauri-drag-region>
@@ -64,6 +65,189 @@
           </div>
         </div>
       </section>
+      <section id="view-talk" class="view fill" inert>
+        <!-- Premier lancement : héberger ou rejoindre -->
+        <div id="welcome" class="card" hidden>
+          <h1>Discuter entre amis</h1>
+          <div class="choices">
+            <span class="knob"></span>
+            <label><input type="radio" name="role" value="join" checked /><span>J'ai une invitation</span></label>
+            <label><input type="radio" name="role" value="host" /><span>J'héberge</span></label>
+          </div>
+          <form id="join" class="form">
+            <label>Invitation<input name="invite" type="text" placeholder="palabre-…" autocomplete="off" spellcheck="false" required /></label>
+            <button class="main" type="submit">Rejoindre</button>
+            <p class="error" role="alert"></p>
+          </form>
+          <form id="host" class="form" hidden>
+            <p class="note">Le serveur tourne sur ce PC et garde les messages ici. Choisis un mot de passe d'accès : il servira à créer un compte sur ton serveur.</p>
+            <label>Mot de passe d'accès<input name="password" type="password" minlength="8" autocomplete="off" required /></label>
+            <button class="main" type="submit">Démarrer le serveur</button>
+            <p class="error" role="alert"></p>
+          </form>
+        </div>
+
+        <!-- Compte -->
+        <div id="sign" class="card" hidden>
+          <h1>Ton compte</h1>
+          <div class="choices">
+            <span class="knob"></span>
+            <label><input type="radio" name="sign" value="register" checked /><span>Créer</span></label>
+            <label><input type="radio" name="sign" value="login" /><span>Se connecter</span></label>
+          </div>
+          <form id="sign-form" class="form">
+            <label>Pseudo<input name="name" type="text" minlength="2" maxlength="20" autocomplete="off" spellcheck="false" required /></label>
+            <label>Ton mot de passe<input name="password" type="password" minlength="8" autocomplete="off" required /></label>
+            <label id="access">Mot de passe d'accès du serveur<input name="access" type="password" autocomplete="off" required /></label>
+            <button class="main" type="submit">Créer mon compte</button>
+            <p class="error" role="alert"></p>
+          </form>
+          <button class="quiet leave" type="button">Changer de serveur</button>
+        </div>
+
+        <!-- Rien à montrer tant que le serveur n'a pas répondu -->
+        <div id="waiting" class="card" hidden>
+          <h1></h1>
+          <p class="note"></p>
+          <button class="main start-server" type="button" hidden>Démarrer le serveur</button>
+          <button class="quiet leave" type="button">Changer de serveur</button>
+        </div>
+
+        <!-- Les blocs de la discussion : leur place se change dans .talk (styles.css) -->
+        <div id="talk" class="talk" hidden>
+          <div id="banner" class="banner" role="status" hidden>
+            <span></span>
+            <button class="main start-server" type="button" hidden>Démarrer</button>
+          </div>
+          <aside class="block friends" aria-label="Amis">
+            <form id="add" class="add">
+              <input name="name" type="text" maxlength="20" placeholder="Pseudo de ton ami" aria-label="Pseudo de ton ami" autocomplete="off" spellcheck="false" tabindex="-1" />
+              <button class="main" type="submit">Ajouter</button>
+            </form>
+            <p id="add-note" class="note" role="status"></p>
+            <div class="scroll">
+              <div id="requests"></div>
+              <h2>Amis</h2>
+              <div id="friends" class="list"><span class="pill" hidden></span></div>
+              <p id="no-friends" class="note">Personne pour l'instant. Clique sur «&nbsp;Ajouter&nbsp;».</p>
+            </div>
+            <div class="me">
+              <button id="me-who" class="who" type="button" title="Voir mon profil">
+                <span id="me-face" class="face"></span>
+                <span id="me-name" class="name"></span>
+              </button>
+              <div class="menu-slot up">
+                <button class="round" type="button" aria-label="Mon compte" aria-expanded="false" data-menu>
+                  <svg viewBox="0 0 24 24"><path d="M6 12h.01M12 12h.01M18 12h.01" /></svg>
+                </button>
+                <div class="menu" inert>
+                  <button id="sign-out" type="button">Se déconnecter</button>
+                  <button class="leave" type="button">Changer de serveur</button>
+                </div>
+              </div>
+            </div>
+          </aside>
+          <section class="block chat" aria-label="Discussion">
+            <p id="no-chat" class="empty">Choisis un ami pour discuter.</p>
+            <div id="chat" class="chat-in" hidden>
+              <header>
+                <button id="chat-who" class="who" type="button" title="Voir le profil">
+                  <span id="chat-face" class="face"></span>
+                  <span id="chat-name" class="name"></span>
+                  <span id="chat-online" class="note"></span>
+                </button>
+                <div class="menu-slot">
+                  <button class="round" type="button" aria-label="Options de la discussion" aria-expanded="false" data-menu>
+                    <svg viewBox="0 0 24 24"><path d="M6 12h.01M12 12h.01M18 12h.01" /></svg>
+                  </button>
+                  <div class="menu" inert><button id="unfriend" type="button">Retirer de mes amis</button></div>
+                </div>
+              </header>
+              <div id="messages" class="messages" tabindex="0" role="log" aria-label="Messages"></div>
+              <p id="send-error" class="error" role="alert"></p>
+              <form id="write" class="write">
+                <textarea name="text" rows="1" maxlength="4000" placeholder="Écris un message" aria-label="Message"></textarea>
+                <button class="send" type="submit" aria-label="Envoyer" title="Envoyer">
+                  <svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6" /></svg>
+                </button>
+              </form>
+            </div>
+          </section>
+          <aside id="profile" class="block profile" aria-label="Profil" hidden>
+            <div class="cover"><img id="cover" alt="" hidden /></div>
+            <button id="profile-close" class="round" type="button" aria-label="Fermer le profil" title="Fermer">
+              <svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17" /></svg>
+            </button>
+            <span id="portrait" class="face portrait"></span>
+            <h1 id="profile-name"></h1>
+            <p id="profile-online" class="note"></p>
+            <div id="profile-view" class="scroll">
+              <h2>Bio</h2>
+              <p id="profile-bio" class="bio"></p>
+              <h2 id="since-title">Sur ce serveur depuis</h2>
+              <p id="profile-since"></p>
+              <button id="profile-edit" class="main" type="button">Modifier mon profil</button>
+            </div>
+            <form id="profile-form" class="form scroll" hidden>
+              <div class="picks">
+                <button id="pick-avatar" class="soft" type="button">Changer la photo</button>
+                <button id="drop-avatar" class="quiet" type="button">Enlever</button>
+                <button id="pick-banner" class="soft" type="button">Changer la bannière</button>
+                <button id="drop-banner" class="quiet" type="button">Enlever</button>
+              </div>
+              <label>Bio<textarea name="bio" rows="4" maxlength="300"></textarea></label>
+              <p class="error" role="alert"></p>
+              <div class="row">
+                <button class="main" type="submit">Enregistrer</button>
+                <button id="profile-cancel" class="soft" type="button">Annuler</button>
+              </div>
+              <input id="picture" type="file" accept="image/png,image/jpeg,image/webp,image/avif,image/bmp" hidden />
+            </form>
+          </aside>
+        </div>
+      </section>
+
+      <section id="view-server" class="view" inert>
+        <div class="card">
+          <div class="setting"><h1>Mon serveur</h1><span id="server-state" class="state"></span></div>
+          <p id="server-note" class="note" role="status"></p>
+          <button id="server-toggle" class="main" type="button"></button>
+        </div>
+        <div class="card">
+          <h2>Invitation</h2>
+          <p id="invite-note" class="note"></p>
+          <div class="row">
+            <input id="invite" type="text" readonly aria-label="Invitation" />
+            <button id="copy" class="main" type="button">Copier</button>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Qui peut se connecter</h2>
+          <form id="net" class="form">
+            <div class="choices">
+              <span class="knob"></span>
+              <label><input type="radio" name="open" value="no" checked /><span>Ce PC seulement</span></label>
+              <label><input type="radio" name="open" value="yes" /><span>Mes amis aussi</span></label>
+            </div>
+            <label>Port<input name="port" type="number" min="1024" max="65535" required /></label>
+            <label>Nom DuckDNS<input name="domain" type="text" placeholder="mon-nom" autocomplete="off" spellcheck="false" /></label>
+            <label>Jeton DuckDNS<input name="token" type="password" autocomplete="off" /></label>
+            <button class="main" type="submit">Enregistrer</button>
+            <p class="error" role="alert"></p>
+          </form>
+          <p id="address-note" class="note" role="status"></p>
+          <p id="outside-note" class="note" role="status"></p>
+        </div>
+        <div class="card">
+          <h2>Mot de passe d'accès</h2>
+          <p class="note">Il sert à créer un compte sur ton serveur. Les comptes déjà créés ne changent pas.</p>
+          <form id="new-access" class="row">
+            <input name="password" type="password" minlength="8" placeholder="Nouveau mot de passe" aria-label="Nouveau mot de passe d'accès" autocomplete="off" required />
+            <button class="main" type="submit">Changer</button>
+          </form>
+          <p id="access-note" class="error" role="status"></p>
+        </div>
+      </section>
     </main>
 
     <aside id="toast" class="toast" aria-label="Mise à jour disponible" inert>
@@ -86,6 +270,15 @@
       <button type="button" data-view="home" aria-label="Accueil" aria-current="page">
         <span class="tip">Accueil</span>
         <svg viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v8a1.5 1.5 0 0 1-1.500 1.500h-4V15h-5v5.500h-4A1.500 1.500 0 0 1 4 19z" /></svg>
+      </button>
+      <button type="button" data-view="talk" aria-label="Messages">
+        <span class="tip">Messages</span>
+        <span id="badge" class="badge" hidden></span>
+        <svg viewBox="0 0 24 24"><path d="M5.500 5h13A1.500 1.500 0 0 1 20 6.500v8a1.500 1.500 0 0 1-1.500 1.500H12l-4.500 3.500V16h-2A1.500 1.500 0 0 1 4 14.500v-8A1.500 1.500 0 0 1 5.500 5z" /></svg>
+      </button>
+      <button type="button" data-view="server" aria-label="Mon serveur" hidden>
+        <span class="tip">Mon serveur</span>
+        <svg viewBox="0 0 24 24"><rect x="4" y="4.500" width="16" height="6.500" rx="1.800" /><rect x="4" y="13" width="16" height="6.500" rx="1.800" /><path d="M7.500 7.750h.01M7.500 16.250h.01" /></svg>
       </button>
       <button type="button" data-view="look" aria-label="Apparence">
         <span class="tip">Apparence</span>

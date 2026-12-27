@@ -1,0 +1,543 @@
+//! Le petit serveur qui tourne dans le Palabre de la personne qui héberge.
+use crate::{
+    db::{Asked, Change, Db},
+    image::{MAX_AVATAR, MAX_BANNER, acceptable},
+    net::{self, Fingerprint, Invite, Key, MAX_REQUEST, MAX_STRANGER, read_frame, sha256, write_frame},
+};
+use argon2::{
+    Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
+    password_hash::{SaltString, rand_core::OsRng},
+};
+use base64::{Engine, prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD}};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    fs, io,
+    net::{IpAddr, Ipv4Addr},
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    io::AsyncReadExt,
+    net::{TcpListener, TcpStream},
+    sync::{Notify, mpsc, watch},
+    task::{JoinHandle, JoinSet},
+    time::timeout,
+};
+use tokio_rustls::TlsAcceptor;
+
+const MAX_CONNECTIONS: usize = 64;
+const MAX_PER_ADDRESS: usize = 8;
+const MAX_TRIES: u32 = 5;
+const LOCKED_FOR: Duration = Duration::from_secs(60);
+const SILENCE: Duration = Duration::from_secs(60);
+const MAX_TEXT: usize = 4000;
+const MAX_BIO: usize = 300;
+pub const MIN_PASSWORD: usize = 8;
+
+pub struct Server {
+    shared: Arc<Shared>,
+    task: JoinHandle<()>,
+    fingerprint: Fingerprint,
+    key: Key,
+    port: u16,
+}
+
+struct Shared {
+    db: Mutex<Db>,
+    online: Mutex<HashMap<i64, Vec<Peer>>>,
+    tries: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+    /// Connexions ouvertes par adresse, pour que personne ne prenne toute la place.
+    places: Mutex<HashMap<IpAddr, usize>>,
+    /// La clé de l'invitation, demandée en premier.
+    key: Key,
+    /// Dernière fois que quelqu'un d'invité est arrivé d'Internet (0 : jamais).
+    outside: watch::Sender<i64>,
+    /// Un seul mot de passe vérifié à la fois : personne ne peut saturer le PC.
+    checking: tokio::sync::Mutex<()>,
+    next: AtomicU64,
+}
+
+#[derive(Clone)]
+struct Peer {
+    id: u64,
+    out: mpsc::Sender<Value>,
+    kick: Arc<Notify>,
+}
+
+/// Une erreur à montrer telle quelle à la personne.
+struct Refused(String);
+impl From<&str> for Refused {
+    fn from(text: &str) -> Self {
+        Self(text.into())
+    }
+}
+impl From<rusqlite::Error> for Refused {
+    fn from(error: rusqlite::Error) -> Self {
+        eprintln!("base de données : {error}");
+        Self("Le serveur n'a pas pu enregistrer. Réessaie.".into())
+    }
+}
+type Reply = Result<Value, Refused>;
+
+impl Server {
+    /// `open` : joignable depuis l'extérieur. Sinon, le serveur n'écoute que ce PC.
+    /// `password` : le mot de passe d'accès choisi dans l'appli, obligatoire la première fois.
+    pub async fn start(folder: &Path, port: u16, open: bool, password: Option<String>) -> Result<Self, String> {
+        let broken = |error: &dyn std::fmt::Display| format!("Le serveur ne peut pas démarrer : {error}");
+        fs::create_dir_all(folder).map_err(|e| broken(&e))?;
+        // Le port d'abord : s'il est pris, on ne touche à rien.
+        let listen_on = if open { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST };
+        let listener = TcpListener::bind((listen_on, port)).await.map_err(|error| {
+            if error.kind() == io::ErrorKind::AddrInUse {
+                format!("Le port {port} est déjà utilisé. Palabre est peut-être déjà ouvert.")
+            } else {
+                broken(&error)
+            }
+        })?;
+        let port = listener.local_addr().map_err(|e| broken(&e))?.port();
+        let db = Db::open(&folder.join("palabre.db")).map_err(|e| broken(&e))?;
+        match password {
+            Some(password) => {
+                let hash = hash(password).await.map_err(|e| e.0)?;
+                db.set_setting("access", &hash).map_err(|e| broken(&e))?;
+            }
+            None if db.setting("access").map_err(|e| broken(&e))?.is_none() => {
+                return Err("Choisis d'abord un mot de passe d'accès.".into());
+            }
+            None => {}
+        }
+        let invite_key = invite_key(&db).map_err(|e| broken(&e))?;
+        let (cert, key) = identity(folder).map_err(|e| broken(&e))?;
+        let fingerprint = sha256(&cert);
+        let acceptor = net::acceptor(cert, key).map_err(|e| broken(&e))?;
+        let shared = Arc::new(Shared {
+            db: Mutex::new(db),
+            online: Mutex::default(),
+            tries: Mutex::default(),
+            places: Mutex::default(),
+            key: invite_key,
+            outside: watch::Sender::new(0),
+            checking: Default::default(),
+            next: AtomicU64::new(1),
+        });
+        let task = tokio::spawn(listen(listener, acceptor, shared.clone()));
+        Ok(Self { shared, task, fingerprint, key: invite_key, port })
+    }
+
+    /// Coupe tout le monde et libère le port.
+    pub async fn stop(self) {
+        self.task.abort();
+        let _ = self.task.await;
+    }
+
+    /// L'invitation pour ce PC. Pour les amis, l'appli remplace l'adresse.
+    pub fn invite(&self) -> Invite {
+        Invite { address: format!("127.0.0.1:{}", self.port), fingerprint: self.fingerprint, key: self.key }
+    }
+
+    /// Prévient quand quelqu'un d'invité arrive d'Internet.
+    pub fn outside(&self) -> watch::Receiver<i64> {
+        self.shared.outside.subscribe()
+    }
+
+    pub async fn set_password(&self, password: String) -> Result<(), String> {
+        let hash = hash(password).await.map_err(|e| e.0)?;
+        self.shared.db.lock().unwrap().set_setting("access", &hash).map_err(|e| Refused::from(e).0)
+    }
+}
+
+/// Créée une seule fois, comme le certificat.
+fn invite_key(db: &Db) -> Result<Key, Box<dyn std::error::Error>> {
+    if let Some(key) = db.setting("invite")? {
+        return Ok(BASE64_URL_SAFE_NO_PAD.decode(key)?.as_slice().try_into()?);
+    }
+    let mut key = Key::default();
+    getrandom::fill(&mut key).map_err(|e| e.to_string())?;
+    db.set_setting("invite", &BASE64_URL_SAFE_NO_PAD.encode(key))?;
+    Ok(key)
+}
+
+/// Le certificat est créé une seule fois, puis gardé : l'invitation reste valable.
+fn identity(folder: &Path) -> Result<(Vec<u8>, Vec<u8>), Box<dyn std::error::Error>> {
+    let (cert_path, key_path) = (folder.join("serveur.cert"), folder.join("serveur.cle"));
+    if cert_path.exists() && key_path.exists() {
+        return Ok((fs::read(cert_path)?, fs::read(key_path)?));
+    }
+    let made = rcgen::generate_simple_self_signed(vec!["palabre".to_string()])?;
+    let (cert, key) = (made.cert.der().to_vec(), made.signing_key.serialize_der());
+    fs::write(key_path, &key)?;
+    fs::write(cert_path, &cert)?;
+    Ok((cert, key))
+}
+
+async fn hash(password: String) -> Result<String, Refused> {
+    if password.chars().count() < MIN_PASSWORD {
+        return Err(Refused(format!("Le mot de passe doit faire au moins {MIN_PASSWORD} caractères.")));
+    }
+    tokio::task::spawn_blocking(move || {
+        Argon2::default()
+            .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
+            .map(|hash| hash.to_string())
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .ok_or("Impossible de protéger ce mot de passe.".into())
+}
+
+async fn matches(password: String, hash: String) -> bool {
+    tokio::task::spawn_blocking(move || {
+        PasswordHash::new(&hash)
+            .is_ok_and(|hash| Argon2::default().verify_password(password.as_bytes(), &hash).is_ok())
+    })
+    .await
+    .unwrap_or(false)
+}
+
+async fn listen(listener: TcpListener, acceptor: TlsAcceptor, shared: Arc<Shared>) {
+    // Quand cette tâche s'arrête, toutes les connexions s'arrêtent avec elle.
+    let mut connections = JoinSet::new();
+    loop {
+        while connections.try_join_next().is_some() {}
+        match listener.accept().await {
+            Ok((tcp, from)) if connections.len() < MAX_CONNECTIONS => {
+                // Sans place, la connexion est fermée aussitôt.
+                if let Some(place) = Place::take(&shared, from.ip().to_canonical()) {
+                    connections.spawn(serve(tcp, place, acceptor.clone()));
+                }
+            }
+            Ok(_) => {}
+            Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+        }
+    }
+}
+
+/// Une place occupée par une adresse, rendue toute seule à la fin de la connexion.
+struct Place(Arc<Shared>, IpAddr);
+impl Place {
+    fn take(shared: &Arc<Shared>, ip: IpAddr) -> Option<Self> {
+        let mut places = shared.places.lock().unwrap();
+        let used = places.entry(ip).or_default();
+        if *used >= MAX_PER_ADDRESS && !ip.is_loopback() {
+            return None;
+        }
+        *used += 1;
+        Some(Self(shared.clone(), ip))
+    }
+}
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut places = self.0.places.lock().unwrap();
+        if let Some(used) = places.get_mut(&self.1) {
+            *used -= 1;
+            if *used == 0 {
+                places.remove(&self.1);
+            }
+        }
+    }
+}
+
+fn from_internet(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => !(ip.is_loopback() || ip.is_private() || ip.is_link_local()),
+        IpAddr::V6(ip) => !(ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()),
+    }
+}
+
+async fn serve(tcp: TcpStream, place: Place, acceptor: TlsAcceptor) {
+    let (shared, ip) = (&place.0, place.1);
+    let _ = tcp.set_nodelay(true);
+    // Sans la clé de l'invitation, on ne va pas plus loin.
+    let welcome = async {
+        let mut tls = acceptor.accept(tcp).await.ok()?;
+        let mut key = Key::default();
+        tls.read_exact(&mut key).await.ok()?;
+        // Comparer les empreintes : le temps de réponse ne dit rien sur la clé.
+        (sha256(&key) == sha256(&shared.key)).then_some(tls)
+    };
+    let Ok(Some(tls)) = timeout(Duration::from_secs(10), welcome).await else { return };
+    if from_internet(ip) {
+        shared.outside.send_replace(now());
+    }
+    let (mut input, mut output) = tokio::io::split(tls);
+    let (out, mut waiting) = mpsc::channel::<Value>(256);
+    let peer = Peer { id: shared.next.fetch_add(1, Ordering::Relaxed), out, kick: Arc::default() };
+    let mut user = None;
+
+    let reading = async {
+        // Le temps d'identification est limité, sinon n'importe qui pourrait garder la place.
+        let opened = Instant::now();
+        loop {
+            let max = if user.is_some() { MAX_REQUEST } else { MAX_STRANGER };
+            let Ok(Ok(request)) = timeout(SILENCE, read_frame(&mut input, max)).await else { break };
+            let id = request["id"].clone();
+            let result = match user {
+                Some(me) => shared.answer(me, &request),
+                None if opened.elapsed() > Duration::from_secs(15 * 60) => break,
+                None => shared.identify(ip, &request).await.map(|(me, reply)| {
+                    user = Some(me);
+                    shared.enter(me, &peer);
+                    reply
+                }),
+            };
+            let reply = match result {
+                Ok(data) => json!({ "id": id, "ok": data }),
+                Err(Refused(text)) => json!({ "id": id, "error": text }),
+            };
+            if peer.out.send(reply).await.is_err() {
+                break;
+            }
+        }
+    };
+    let writing = async {
+        while let Some(value) = waiting.recv().await {
+            let sent = timeout(Duration::from_secs(20), write_frame(&mut output, &value)).await;
+            if !matches!(sent, Ok(Ok(()))) {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        _ = reading => {}
+        _ = writing => {}
+        _ = peer.kick.notified() => {}
+    }
+    if let Some(me) = user {
+        shared.leave(me, peer.id);
+    }
+}
+
+fn text<'a>(request: &'a Value, key: &str) -> &'a str {
+    request[key].as_str().unwrap_or_default()
+}
+
+/// Absente : on n'y touche pas. Vide : on l'enlève.
+fn picture(value: &Value, given: bool, max: usize) -> Result<Change, Refused> {
+    if !given {
+        return Ok(None);
+    }
+    let Some(data) = value.as_str() else { return Ok(Some(None)) };
+    let data = BASE64_STANDARD.decode(data).map_err(|_| "Image illisible.")?;
+    if data.len() > max {
+        return Err("Image trop lourde.".into());
+    }
+    if !acceptable(&data) {
+        return Err("Ce format d'image n'est pas accepté.".into());
+    }
+    Ok(Some(Some((BASE64_URL_SAFE_NO_PAD.encode(sha256(&data)), data))))
+}
+
+fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64
+}
+
+impl Shared {
+    async fn identify(&self, ip: IpAddr, request: &Value) -> Result<(i64, Value), Refused> {
+        match text(request, "op") {
+            "resume" => {
+                let token = BASE64_URL_SAFE_NO_PAD.decode(text(request, "token")).unwrap_or_default();
+                let me = self.db.lock().unwrap().session(&sha256(&token))?;
+                Ok((me.ok_or("session")?, Value::Null))
+            }
+            op @ ("login" | "register") => {
+                let _one = self.checking.lock().await;
+                self.check_tries(ip)?;
+                let (name, password) = (text(request, "name").trim(), text(request, "password"));
+                let me = if op == "login" { self.login(name, password).await } else {
+                    self.register(name, password, text(request, "access")).await
+                }?;
+                let Some(me) = me else {
+                    self.failed(ip);
+                    return Err(if op == "login" { "Pseudo ou mot de passe incorrect." } else {
+                        "Le mot de passe d'accès du serveur est incorrect."
+                    }.into());
+                };
+                self.tries.lock().unwrap().remove(&ip);
+                let mut token = [0; 32];
+                getrandom::fill(&mut token).map_err(|_| "Connexion impossible. Réessaie.")?;
+                // Le serveur ne garde que l'empreinte du jeton.
+                self.db.lock().unwrap().add_session(&sha256(&token), me)?;
+                Ok((me, json!({ "token": BASE64_URL_SAFE_NO_PAD.encode(token) })))
+            }
+            "ping" => Err("ping".into()),
+            _ => Err("session".into()),
+        }
+    }
+
+    async fn login(&self, name: &str, password: &str) -> Result<Option<i64>, Refused> {
+        let Some((id, hash)) = self.db.lock().unwrap().user_by_name(name)? else { return Ok(None) };
+        Ok(matches(password.into(), hash).await.then_some(id))
+    }
+
+    async fn register(&self, name: &str, password: &str, access: &str) -> Result<Option<i64>, Refused> {
+        let expected = self.db.lock().unwrap().setting("access")?.unwrap_or_default();
+        if !matches(access.into(), expected).await {
+            return Ok(None);
+        }
+        let size = name.chars().count();
+        if !(2..=20).contains(&size)
+            || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))
+        {
+            return Err("Le pseudo doit faire 2 à 20 caractères : lettres, chiffres, espace, point ou tiret.".into());
+        }
+        let hash = hash(password.into()).await?;
+        let added = self.db.lock().unwrap().add_user(name, &hash, now())?;
+        Ok(Some(added.ok_or("Ce pseudo est déjà pris.")?))
+    }
+
+    fn check_tries(&self, ip: IpAddr) -> Result<(), Refused> {
+        let mut tries = self.tries.lock().unwrap();
+        tries.retain(|_, (_, last)| last.elapsed() < LOCKED_FOR);
+        match tries.get(&ip) {
+            Some((count, _)) if *count >= MAX_TRIES => {
+                Err("Trop d'essais ratés. Attends une minute, puis réessaie.".into())
+            }
+            _ => Ok(()),
+        }
+    }
+    fn failed(&self, ip: IpAddr) {
+        let mut tries = self.tries.lock().unwrap();
+        let entry = tries.entry(ip).or_insert((0, Instant::now()));
+        *entry = (entry.0 + 1, Instant::now());
+    }
+
+    fn enter(&self, me: i64, peer: &Peer) {
+        let first = {
+            let mut online = self.online.lock().unwrap();
+            let peers = online.entry(me).or_default();
+            peers.push(peer.clone());
+            peers.len() == 1
+        };
+        if first {
+            self.refresh_friends(me);
+        }
+    }
+    fn leave(&self, me: i64, peer: u64) {
+        let last = {
+            let mut online = self.online.lock().unwrap();
+            let Some(peers) = online.get_mut(&me) else { return };
+            peers.retain(|other| other.id != peer);
+            peers.is_empty() && online.remove(&me).is_some()
+        };
+        if last {
+            self.refresh_friends(me);
+        }
+    }
+
+    fn push(&self, to: i64, event: &str, data: Value) {
+        for peer in self.online.lock().unwrap().get(&to).into_iter().flatten() {
+            // File pleine : cette connexion ne suit plus, on la coupe et elle se reconnectera.
+            if peer.out.try_send(json!({ "event": event, "data": data })).is_err() {
+                peer.kick.notify_one();
+            }
+        }
+    }
+    fn state(&self, me: i64) -> Reply {
+        let online: Vec<i64> = self.online.lock().unwrap().keys().copied().collect();
+        Ok(self.db.lock().unwrap().state(me, |id| online.contains(&id))?)
+    }
+    fn refresh(&self, who: i64) {
+        // Le verrou est rendu avant de lire l'état, qui le reprend.
+        let here = self.online.lock().unwrap().contains_key(&who);
+        if here && let Ok(state) = self.state(who) {
+            self.push(who, "state", state);
+        }
+    }
+    fn refresh_friends(&self, me: i64) {
+        let friends = self.db.lock().unwrap().friend_ids(me).unwrap_or_default();
+        friends.into_iter().for_each(|friend| self.refresh(friend));
+    }
+
+    fn answer(&self, me: i64, request: &Value) -> Reply {
+        let other = request["user"].as_i64().unwrap_or_default();
+        match text(request, "op") {
+            "ping" => {}
+            "state" => return self.state(me),
+            "logout" => {
+                let token = BASE64_URL_SAFE_NO_PAD.decode(text(request, "token")).unwrap_or_default();
+                self.db.lock().unwrap().end_session(&sha256(&token))?;
+            }
+            "friend_ask" => {
+                let (other, asked) = {
+                    let db = self.db.lock().unwrap();
+                    let (other, _) = db
+                        .user_by_name(text(request, "name").trim())?
+                        .ok_or("Aucun compte avec ce pseudo sur ce serveur.")?;
+                    if other == me {
+                        return Err("C'est ton propre pseudo.".into());
+                    }
+                    (other, db.ask_friend(me, other)?)
+                };
+                if asked == Asked::Already {
+                    return Err("C'est déjà fait : vous êtes amis, ou ta demande attend une réponse.".into());
+                }
+                self.refresh(me);
+                self.refresh(other);
+            }
+            op @ ("friend_accept" | "friend_remove") => {
+                let changed = {
+                    let db = self.db.lock().unwrap();
+                    if op == "friend_accept" { db.accept_friend(me, other)? } else { db.remove_friend(me, other)? }
+                };
+                if !changed {
+                    return Err("Cette demande n'existe plus.".into());
+                }
+                self.refresh(me);
+                self.refresh(other);
+            }
+            "send" => {
+                let (text, nonce) = (text(request, "text").trim(), text(request, "nonce"));
+                if text.is_empty() || nonce.is_empty() || nonce.len() > 64 {
+                    return Err("Message vide.".into());
+                }
+                if text.chars().count() > MAX_TEXT {
+                    return Err(Refused(format!("Message trop long : {MAX_TEXT} caractères au maximum.")));
+                }
+                let (message, new) = {
+                    let db = self.db.lock().unwrap();
+                    if !db.are_friends(me, other)? {
+                        return Err("Vous n'êtes plus amis : le message n'est pas parti.".into());
+                    }
+                    db.add_message(me, other, text, now(), nonce)?
+                };
+                if new {
+                    self.push(me, "message", message.clone());
+                    self.push(other, "message", message.clone());
+                }
+                return Ok(message);
+            }
+            op @ ("history" | "read") => {
+                let db = self.db.lock().unwrap();
+                if !db.are_friends(me, other)? {
+                    return Err("Vous n'êtes plus amis.".into());
+                }
+                if op == "history" {
+                    return Ok(db.history(me, other, request["before"].as_i64().unwrap_or(i64::MAX))?);
+                }
+                db.mark_read(me, other, request["last"].as_i64().unwrap_or_default())?;
+            }
+            "profile" => {
+                let bio = text(request, "bio").trim();
+                if bio.chars().count() > MAX_BIO {
+                    return Err(Refused(format!("Bio trop longue : {MAX_BIO} caractères au maximum.")));
+                }
+                let avatar = picture(&request["avatar"], request.get("avatar").is_some(), MAX_AVATAR)?;
+                let banner = picture(&request["banner"], request.get("banner").is_some(), MAX_BANNER)?;
+                self.db.lock().unwrap().set_profile(me, bio, avatar, banner)?;
+                self.refresh(me);
+                self.refresh_friends(me);
+            }
+            "image" => {
+                let data = self.db.lock().unwrap().image(me, text(request, "image"))?;
+                return Ok(BASE64_STANDARD.encode(data.ok_or("Cette image n'existe plus.")?).into());
+            }
+            _ => return Err("Cette version de Palabre ne connaît pas cette demande.".into()),
+        }
+        Ok(Value::Null)
+    }
+}

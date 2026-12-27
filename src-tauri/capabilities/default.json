@@ -12,6 +12,7 @@
     "core:window:allow-set-always-on-top",
     "core:window:allow-set-fullscreen",
     "core:window:allow-set-effects",
+    "core:window:allow-request-user-attention",
     "updater:default"
   ]
 }

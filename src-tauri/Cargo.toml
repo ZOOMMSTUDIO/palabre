@@ -1,7 +1,7 @@
 [package]
 name = "palabre"
 version = "0.1.0"
-description = "Discussion privée à deux"
+description = "Discussion privée entre amis"
 authors = ["Palabre"]
 edition = "2024"
 
@@ -18,9 +18,21 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+argon2 = { version = "0.5", features = ["std"] }
+base64 = "0.23.1"
+getrandom = "0.3"
+keyring = { version = "3", default-features = false, features = ["windows-native"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sha2 = "0.11.3"
 tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
 tauri-plugin-updater = "2.14.1"
+tokio = { version = "1.55.0", features = ["net", "io-util", "sync", "time", "rt", "macros"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
@@ -31,6 +43,12 @@ windows-core = "0.62"
 [profile.release]
 codegen-units = 1
 lto = true
-opt-level = 3
+opt-level = "s"
 panic = "abort"
 strip = true
+
+# La vérification des mots de passe est lourde exprès : on la garde rapide pour l'appli
+[profile.release.package.argon2]
+opt-level = 3
+[profile.release.package.blake2]
+opt-level = 3

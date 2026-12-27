@@ -1,8 +1,32 @@
+mod app;
+mod db;
+mod duckdns;
+mod image;
+mod link;
+mod net;
+mod server;
+#[cfg(test)]
+mod tests;
+
 use tauri::{Manager, WindowEvent};
 
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .setup(|app| app::setup(app).map_err(Into::into))
+        .invoke_handler(tauri::generate_handler![
+            app::status,
+            app::join,
+            app::leave_server,
+            app::sign_in,
+            app::sign_out,
+            app::request,
+            app::host_start,
+            app::host_stop,
+            app::host_password,
+            app::host_settings,
+            app::open_link,
+        ])
         .on_window_event(|window, event| {
             // Fenêtre réduite : on demande au moteur web de rendre la mémoire dont il n'a pas besoin.
             #[cfg(windows)]
