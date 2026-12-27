@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="stylesheet" href="/src/styles.css" />
+    <title>Palabre</title>
+    <script type="module" src="/src/main.ts"></script>
+  </head>
+  <body>
+    <header class="topbar" data-tauri-drag-region>
+      <span class="brand" data-tauri-drag-region>Palabre</span>
+      <div class="window-buttons">
+        <button id="win-min" type="button" aria-label="Réduire" title="Réduire">
+          <svg viewBox="0 0 12 12"><path d="M2.5 6h7" /></svg>
+        </button>
+        <button id="win-max" type="button" aria-label="Agrandir ou restaurer" title="Agrandir ou restaurer">
+          <svg viewBox="0 0 12 12"><rect x="2.5" y="2.5" width="7" height="7" rx="1.8" /></svg>
+        </button>
+        <button id="win-close" class="close" type="button" aria-label="Fermer" title="Fermer">
+          <svg viewBox="0 0 12 12"><path d="M3 3l6 6M9 3l-6 6" /></svg>
+        </button>
+      </div>
+    </header>
+
+    <main>
+      <section id="view-home" class="view active">
+        <time id="clock" class="clock"></time>
+        <p id="date" class="date"></p>
+      </section>
+
+      <section id="view-look" class="view" inert>
+        <div class="card">
+          <h1>Apparence</h1>
+          <label class="setting" for="transparency">
+            <span>Transparence</span>
+            <output id="transparency-value" for="transparency"></output>
+          </label>
+          <div class="slider">
+            <span id="bubble" class="bubble" aria-hidden="true"></span>
+            <input id="transparency" type="range" min="0" max="100" step="1" />
+          </div>
+          <div class="ends"><span>Opaque</span><span>Transparent</span></div>
+          <fieldset class="blur">
+            <legend>Flou derrière la fenêtre</legend>
+            <div class="choices">
+              <span class="knob"></span>
+              <label><input type="radio" name="blur" value="acrylic" checked /><span>Verre dépoli</span></label>
+              <label><input type="radio" name="blur" value="none" /><span>Aucun</span></label>
+            </div>
+          </fieldset>
+        </div>
+        <div class="card">
+          <div class="setting">
+            <h2>Mise à jour</h2>
+            <span id="version" class="version"></span>
+          </div>
+          <p id="update-status" class="note" role="status"></p>
+          <div class="update-slot">
+            <button id="update" class="update" type="button" data-state="idle" aria-label="Rechercher une mise à jour">
+              <span class="update-fill"></span>
+              <span class="update-label">Rechercher</span>
+            </button>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <aside id="toast" class="toast" aria-label="Mise à jour disponible" inert>
+      <div class="setting">
+        <strong>Nouvelle version</strong>
+        <button id="toast-close" class="toast-close" type="button" aria-label="Plus tard" title="Plus tard">
+          <svg viewBox="0 0 12 12"><path d="M3 3l6 6M9 3l-6 6" /></svg>
+        </button>
+      </div>
+      <p id="toast-text" class="note" role="status"></p>
+      <div class="update-slot">
+        <button id="toast-update" class="update" type="button" data-state="idle">
+          <span class="update-fill"></span>
+          <span class="update-label">Mettre à jour</span>
+        </button>
+      </div>
+    </aside>
+
+    <nav class="dock" aria-label="Menu">
+      <button type="button" data-view="home" aria-label="Accueil" aria-current="page">
+        <span class="tip">Accueil</span>
+        <svg viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v8a1.5 1.5 0 0 1-1.500 1.500h-4V15h-5v5.500h-4A1.500 1.500 0 0 1 4 19z" /></svg>
+      </button>
+      <button type="button" data-view="look" aria-label="Apparence">
+        <span class="tip">Apparence</span>
+        <svg viewBox="0 0 24 24"><path d="M4 7h9M19 7h1M4 17h1M11 17h9" /><circle cx="16" cy="7" r="2.600" /><circle cx="8" cy="17" r="2.600" /></svg>
+      </button>
+      <span class="separator"></span>
+      <button type="button" id="pin" aria-label="Garder au premier plan" aria-pressed="false">
+        <span class="tip">Garder au premier plan</span>
+        <svg viewBox="0 0 24 24"><path d="M9 4h6l-.8 6 3.300 3.500h-11L9.800 10zM12 13.500V20" /></svg>
+      </button>
+      <button type="button" id="fullscreen" aria-label="Plein écran" aria-pressed="false">
+        <span class="tip">Plein écran</span>
+        <svg viewBox="0 0 24 24"><path d="M4 9V5.500A1.500 1.500 0 0 1 5.500 4H9M15 4h3.500A1.500 1.500 0 0 1 20 5.500V9M20 15v3.500a1.500 1.500 0 0 1-1.500 1.500H15M9 20H5.500A1.500 1.500 0 0 1 4 18.500V15" /></svg>
+      </button>
+    </nav>
+  </body>
+</html>
