@@ -23,7 +23,7 @@
         "transparent": true,
         "shadow": true,
         "theme": "Dark",
-        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,SpareRendererForSitePerProcess,Translate,OptimizationHints,MediaRouter --disable-background-networking --disable-component-update --disable-sync --disable-extensions",
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,SpareRendererForSitePerProcess,Translate,OptimizationHints,MediaRouter --disable-background-networking --disable-component-update --disable-sync --disable-extensions --autoplay-policy=no-user-gesture-required",
         "windowEffects": {
           "effects": [
             "acrylic"

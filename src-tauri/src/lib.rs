@@ -1,10 +1,14 @@
 mod app;
+mod calls;
 mod db;
 mod duckdns;
 mod guard;
 mod image;
 mod link;
+mod media;
 mod net;
+#[cfg(windows)]
+mod notify;
 mod server;
 #[cfg(test)]
 mod attacks;
@@ -17,7 +21,11 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(only_our_pages())
-        .setup(|app| app::setup(app).map_err(Into::into))
+        .setup(|app| {
+            #[cfg(windows)]
+            notify::register(app.handle());
+            app::setup(app).map_err(Into::into)
+        })
         .invoke_handler(tauri::generate_handler![
             app::status,
             app::join,
@@ -33,6 +41,9 @@ pub fn run() {
             app::host_renew,
             app::host_accounts,
             app::host_block,
+            app::voice_open,
+            app::voice_close,
+            app::notify,
         ])
         .on_window_event(|window, event| {
             // Fenêtre réduite : on demande au moteur web de rendre la mémoire dont il n'a pas besoin.

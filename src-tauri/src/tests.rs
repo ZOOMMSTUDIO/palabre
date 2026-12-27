@@ -387,3 +387,89 @@ async fn duckdns_answers() {
     let refused = crate::duckdns::update("palabre-essai", "00000000-0000-0000-0000-000000000000").await;
     assert_eq!(refused.unwrap_err(), "DuckDNS refuse : vérifie le nom et le jeton.");
 }
+
+/// Attend un état d'appel et rend l'événement.
+async fn call_state(app: &App, state: &str) -> Value {
+    let find = |seen: &Seen| {
+        let events = seen.events.lock().unwrap();
+        events.iter().rev().find(|e| e["event"] == "call" && e["data"]["state"] == state).cloned()
+    };
+    app.until(|seen| find(seen).is_some()).await;
+    let found = find(&app.seen).unwrap()["data"].take();
+    app.seen.events.lock().unwrap().clear();
+    found
+}
+
+#[tokio::test]
+async fn calls() {
+    use tokio::net::UdpSocket;
+    const HERE: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    let folder = Folder::new();
+    let server = folder.server().await;
+    let (a, b, c) = tokio::join!(App::new(&server, "Alix"), App::new(&server, "Bea"), App::new(&server, "Chloe"));
+    let (ia, ib) = (a.id().await, b.id().await);
+    assert!(a.ask(json!({ "op": "call_start", "user": ib })).await.is_err(), "pas encore amis");
+    befriend(&a, &b, "Bea").await;
+    befriend(&c, &b, "Bea").await;
+
+    // Refusé.
+    let id = a.ask(json!({ "op": "call_start", "user": ib })).await.unwrap();
+    assert_eq!(call_state(&b, "ring").await["user"], ia);
+    assert!(c.ask(json!({ "op": "call_start", "user": ib })).await.unwrap_err().contains("déjà en appel"));
+    b.ask(json!({ "op": "call_end", "call": id })).await.unwrap();
+    call_state(&a, "ended").await;
+    b.seen.events.lock().unwrap().clear();
+
+    // Accepté : chacun reçoit son laissez-passer, et seulement les deux.
+    let id = a.ask(json!({ "op": "call_start", "user": ib })).await.unwrap();
+    call_state(&b, "ring").await;
+    assert!(c.ask(json!({ "op": "call_accept", "call": id })).await.is_err());
+    assert!(a.ask(json!({ "op": "call_accept", "call": id })).await.is_err());
+    b.ask(json!({ "op": "call_accept", "call": id })).await.unwrap();
+    let (pa, pb) = (call_state(&a, "active").await, call_state(&b, "active").await);
+    assert_ne!(pa["pass"], pb["pass"]);
+    assert!(b.ask(json!({ "op": "call_accept", "call": id })).await.is_err(), "déjà accepté");
+    a.ask(json!({ "op": "call_signal", "call": id, "sdp": "bonjour" })).await.unwrap();
+    assert_eq!(call_state(&b, "signal").await["sdp"], "bonjour");
+    assert!(c.ask(json!({ "op": "call_signal", "call": id, "sdp": "x" })).await.is_err());
+    c.ask(json!({ "op": "call_end", "call": id })).await.unwrap();
+
+    // Le son passe dans les deux sens, par les prises locales.
+    let pass = |event: &Value| event["pass"].as_str().unwrap().to_owned();
+    let (porta, worka) = crate::media::open(&server.invite(), &pass(&pa), HERE).await.unwrap();
+    let (portb, workb) = crate::media::open(&server.invite(), &pass(&pb), HERE).await.unwrap();
+    let (worka, workb) = (tokio::spawn(worka), tokio::spawn(workb));
+    let (web_a, web_b) = (UdpSocket::bind("127.0.0.1:0").await.unwrap(), UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let mut data = [0; 2048];
+    let mut heard = [false; 2];
+    for _ in 0..50 {
+        web_a.send_to(b"de A", ("127.0.0.1", porta)).await.unwrap();
+        web_b.send_to(b"de B", ("127.0.0.1", portb)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        heard[0] |= web_a.try_recv(&mut data).is_ok_and(|n| &data[..n] == b"de B");
+        heard[1] |= web_b.try_recv(&mut data).is_ok_and(|n| &data[..n] == b"de A");
+        if heard == [true; 2] { break; }
+    }
+    assert_eq!(heard, [true; 2]);
+
+    // Un laissez-passer inventé ne donne rien.
+    let (_, fake) = crate::media::open(&server.invite(), "AAAA", HERE).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), fake).await.expect("connexion encore ouverte");
+
+    // Raccrocher ferme aussi le passage du son.
+    a.ask(json!({ "op": "call_end", "call": id })).await.unwrap();
+    call_state(&b, "ended").await;
+    for work in [worka, workb] {
+        tokio::time::timeout(Duration::from_secs(3), work).await.expect("son encore ouvert").unwrap();
+    }
+
+    // Partir pendant la sonnerie ou l'appel termine l'appel.
+    let id = a.ask(json!({ "op": "call_start", "user": ib })).await.unwrap();
+    call_state(&b, "ring").await;
+    b.ask(json!({ "op": "call_accept", "call": id })).await.unwrap();
+    call_state(&b, "active").await;
+    drop(a);
+    call_state(&b, "ended").await;
+    c.ask(json!({ "op": "call_start", "user": ib })).await.unwrap();
+    server.stop().await;
+}

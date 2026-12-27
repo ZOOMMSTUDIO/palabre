@@ -1,9 +1,10 @@
 //! Le petit serveur qui tourne dans le Palabre de la personne qui héberge.
 use crate::{
+    calls::Calls,
     db::{Asked, Change, Db},
     guard::{Gate, Pace, Tries, good_name},
     image::{MAX_AVATAR, MAX_BANNER, acceptable},
-    net::{self, Fingerprint, Invite, Key, MAX_REQUEST, MAX_STRANGER, read_frame, sha256, write_frame},
+    net::{self, Fingerprint, Invite, Key, MAX_REQUEST, MAX_STRANGER, read_frame, read_packet, sha256, write_frame, write_packet},
 };
 use argon2::{
     Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
@@ -23,7 +24,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
     net::{TcpListener, TcpStream},
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch},
     task::{JoinHandle, JoinSet},
@@ -40,6 +41,10 @@ const MAX_MESSAGES_A_DAY: u32 = 5000;
 const DAY: Duration = Duration::from_secs(24 * 3600);
 const SILENCE: Duration = Duration::from_secs(60);
 const MAX_TEXT: usize = 4000;
+/// Description technique d'un appel, échangée une fois par les deux applis.
+const MAX_SIGNAL: usize = 32 * 1024;
+/// Le son prend environ 6 Ko par seconde. Au-delà de cette limite, on jette.
+const MAX_SOUND: usize = 48 * 1024;
 const MAX_BIO: usize = 300;
 pub const MIN_PASSWORD: usize = 8;
 
@@ -56,6 +61,7 @@ struct Shared {
     online: Mutex<HashMap<i64, Vec<Peer>>>,
     tries: Mutex<Tries>,
     gate: Mutex<Gate>,
+    calls: Mutex<Calls>,
     /// Messages envoyés par compte depuis le début de la journée.
     sent: Mutex<HashMap<i64, (u32, Instant)>>,
     /// Vérifié quand le pseudo n'existe pas : la réponse prend le même temps.
@@ -132,6 +138,7 @@ impl Server {
             online: Mutex::default(),
             tries: Mutex::default(),
             gate: Mutex::default(),
+            calls: Mutex::default(),
             sent: Mutex::default(),
             decoy,
             key: invite_key,
@@ -290,10 +297,16 @@ async fn serve(tcp: TcpStream, mut place: Place, acceptor: TlsAcceptor) {
         (sha256(&key) == sha256(&shared.key)).then_some(tls)
     };
     let Ok(Some(tls)) = timeout(Duration::from_secs(6), welcome).await else { return };
+    let mut tls = tls;
     place.invited();
     if from_internet(ip) {
         shared.outside.send_replace(now());
     }
+    let Ok(Ok(first)) = timeout(SILENCE, read_frame(&mut tls, MAX_STRANGER)).await else { return };
+    if text(&first, "op") == "media" {
+        return shared.sound(tls, text(&first, "token")).await;
+    }
+    let mut first = Some(first);
     let (mut input, mut output) = tokio::io::split(tls);
     let (out, mut waiting) = mpsc::channel::<Waiting>(256);
     let peer = Peer { id: shared.next.fetch_add(1, Ordering::Relaxed), out, kick: Arc::default() };
@@ -306,9 +319,15 @@ async fn serve(tcp: TcpStream, mut place: Place, acceptor: TlsAcceptor) {
         let replies = Arc::new(Semaphore::new(MAX_WAITING));
         loop {
             let max = if user.is_some() { MAX_REQUEST } else { MAX_STRANGER };
-            let Ok(Ok(request)) = timeout(SILENCE, read_frame(&mut input, max)).await else { break };
+            let request = match first.take() {
+                Some(request) => request,
+                None => match timeout(SILENCE, read_frame(&mut input, max)).await {
+                    Ok(Ok(request)) => request,
+                    _ => break,
+                },
+            };
             let cost = match text(&request, "op") {
-                "profile" => 10.0,
+                "profile" | "call_start" => 10.0,
                 "image" | "history" => 2.0,
                 _ => 1.0,
             };
@@ -317,7 +336,7 @@ async fn serve(tcp: TcpStream, mut place: Place, acceptor: TlsAcceptor) {
             // Seulement un nombre : le serveur ne renvoie jamais tel quel ce qu'on lui envoie.
             let id = request["id"].as_u64();
             let result = match user {
-                Some(me) => shared.answer(me, &request),
+                Some(me) => shared.answer(me, peer.id, &request),
                 None if opened.elapsed() > Duration::from_secs(15 * 60) => break,
                 None => shared.identify(ip, &request).await.map(|(me, reply)| {
                     user = Some(me);
@@ -469,13 +488,55 @@ impl Shared {
             peers.retain(|other| other.id != peer);
             peers.is_empty() && online.remove(&me).is_some()
         };
+        let ended = self.calls.lock().unwrap().leave(me, peer, last);
+        self.calls_ended(ended);
         if last {
             self.refresh_friends(me);
         }
     }
 
+    fn calls_ended(&self, ended: impl IntoIterator<Item = (u64, [i64; 2])>) {
+        for (id, users) in ended {
+            users.into_iter().for_each(|user| self.push(user, "call", json!({ "id": id, "state": "ended" })));
+        }
+    }
+    /// Une connexion à part, qui ne porte que le son d'un appel accepté.
+    async fn sound(&self, tls: impl AsyncRead + AsyncWrite, pass: &str) {
+        let Some((id, side, mut waiting)) = self.calls.lock().unwrap().join(pass) else { return };
+        let (mut input, mut output) = tokio::io::split(tls);
+        let reading = async {
+            let (mut second, mut size) = (Instant::now(), 0);
+            while let Ok(Ok(packet)) = timeout(Duration::from_secs(20), read_packet(&mut input)).await {
+                if second.elapsed() >= Duration::from_secs(1) {
+                    (second, size) = (Instant::now(), 0);
+                }
+                size += packet.len();
+                if size <= MAX_SOUND && !self.calls.lock().unwrap().pass_on(id, side, packet) {
+                    break;
+                }
+            }
+        };
+        let writing = async {
+            // La file se ferme quand l'appel se termine.
+            while let Some(packet) = waiting.recv().await {
+                let sent = timeout(Duration::from_secs(5), write_packet(&mut output, &packet)).await;
+                if !matches!(sent, Ok(Ok(()))) {
+                    break;
+                }
+            }
+        };
+        tokio::select! { _ = reading => {}, _ = writing => {} }
+    }
+
     fn push(&self, to: i64, event: &str, data: Value) {
+        self.push_to(to, None, event, data);
+    }
+    /// `only` : une seule des connexions de cette personne.
+    fn push_to(&self, to: i64, only: Option<u64>, event: &str, data: Value) {
         for peer in self.online.lock().unwrap().get(&to).into_iter().flatten() {
+            if only.is_some_and(|only| only != peer.id) {
+                continue;
+            }
             // File pleine : cette connexion ne suit plus, on la coupe et elle se reconnectera.
             if peer.out.try_send((json!({ "event": event, "data": data }), None)).is_err() {
                 peer.kick.notify_one();
@@ -513,7 +574,7 @@ impl Shared {
         Ok(())
     }
 
-    fn answer(&self, me: i64, request: &Value) -> Reply {
+    fn answer(&self, me: i64, peer: u64, request: &Value) -> Reply {
         let other = request["user"].as_i64().unwrap_or_default();
         match text(request, "op") {
             "ping" => {}
@@ -546,6 +607,10 @@ impl Shared {
                 };
                 if !changed {
                     return Err("Cette demande n'existe plus.".into());
+                }
+                if op == "friend_remove" {
+                    let ended = self.calls.lock().unwrap().part(me, other);
+                    self.calls_ended(ended);
                 }
                 self.refresh(me);
                 self.refresh(other);
@@ -592,6 +657,48 @@ impl Shared {
                 self.db.lock().unwrap().set_profile(me, bio, avatar, banner)?;
                 self.refresh(me);
                 self.refresh_friends(me);
+            }
+            "call_start" => {
+                if !self.db.lock().unwrap().are_friends(me, other)? {
+                    return Err("Vous n'êtes plus amis.".into());
+                }
+                if !self.online.lock().unwrap().contains_key(&other) {
+                    return Err("Ton ami n'est pas connecté.".into());
+                }
+                let id = {
+                    let mut calls = self.calls.lock().unwrap();
+                    if calls.busy(me) {
+                        return Err("Tu es déjà en appel.".into());
+                    }
+                    if calls.busy(other) {
+                        return Err("Ton ami est déjà en appel.".into());
+                    }
+                    calls.start(me, peer, other)
+                };
+                self.push(other, "call", json!({ "id": id, "state": "ring", "user": me }));
+                return Ok(id.into());
+            }
+            "call_accept" => {
+                let id = request["call"].as_u64().unwrap_or_default();
+                let sides = self.calls.lock().unwrap().accept(id, me, peer).ok_or("Cet appel est terminé.")?;
+                for (user, peer, pass) in sides {
+                    self.push_to(user, Some(peer), "call", json!({ "id": id, "state": "active", "pass": pass }));
+                }
+                // Mes autres fenêtres arrêtent de sonner.
+                self.push(me, "call", json!({ "id": id, "state": "answered" }));
+            }
+            "call_signal" => {
+                let (id, sdp) = (request["call"].as_u64().unwrap_or_default(), text(request, "sdp"));
+                if sdp.len() > MAX_SIGNAL {
+                    return Err("Appel impossible.".into());
+                }
+                let (user, peer) = self.calls.lock().unwrap().other(id, peer).ok_or("Cet appel est terminé.")?;
+                self.push_to(user, Some(peer), "call", json!({ "id": id, "state": "signal", "sdp": sdp }));
+            }
+            "call_end" => {
+                let id = request["call"].as_u64().unwrap_or_default();
+                let users = self.calls.lock().unwrap().end(id, me, peer);
+                self.calls_ended(users.map(|users| (id, users)));
             }
             "image" => {
                 let data = self.db.lock().unwrap().image(me, text(request, "image"))?;

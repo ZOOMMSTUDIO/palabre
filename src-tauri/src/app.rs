@@ -1,6 +1,7 @@
 //! Le lien entre l'interface et le reste : réglages gardés, connexion et serveur.
 use crate::{
     link::{Host, Link},
+    media,
     duckdns,
     net::Invite,
     server::Server,
@@ -43,6 +44,8 @@ pub struct Palabre {
     status: Mutex<&'static str>,
     link: Link,
     linked: Mutex<Option<JoinHandle<()>>>,
+    /// Le son de l'appel en cours.
+    voice: Mutex<Option<JoinHandle<()>>>,
     server: tokio::sync::Mutex<Option<Server>>,
     /// Ce que l'interface doit savoir du serveur, sans attendre le verrou du dessus.
     server_on: Mutex<bool>,
@@ -69,6 +72,7 @@ pub fn setup(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         status: Mutex::new("none"),
         link: Link::default(),
         linked: Mutex::default(),
+        voice: Mutex::default(),
         server: Default::default(),
         server_on: Mutex::new(false),
         server_error: Mutex::default(),
@@ -436,4 +440,30 @@ pub async fn host_block(palabre: Shared<'_>, user: i64, blocked: bool) -> Result
         Some(server) => server.block(user, blocked),
         None => Err("Démarre d'abord le serveur.".into()),
     }
+}
+
+/// Ouvre le passage du son d'un appel, et rend le port local où le moteur web doit l'envoyer.
+#[tauri::command]
+pub async fn voice_open(palabre: Shared<'_>, pass: String, here: std::net::IpAddr) -> Result<u16, String> {
+    let invite = palabre.config.lock().unwrap().invite.as_deref().and_then(Invite::decode);
+    let (port, work) = media::open(&invite.ok_or("Pas de serveur.")?, &pass, here).await?;
+    let old = palabre.voice.lock().unwrap().replace(tauri::async_runtime::spawn(work));
+    if let Some(old) = old {
+        old.abort();
+    }
+    Ok(port)
+}
+
+#[tauri::command]
+pub fn voice_close(palabre: Shared) {
+    if let Some(voice) = palabre.voice.lock().unwrap().take() {
+        voice.abort();
+    }
+}
+
+#[tauri::command]
+pub async fn notify(app: AppHandle, user: i64, title: String, text: String, quiet: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    crate::notify::show(app, user, &title, &text, quiet)?;
+    Ok(())
 }

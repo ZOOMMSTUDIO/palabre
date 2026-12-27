@@ -1,7 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { UserAttentionType, getCurrentWindow } from "@tauri-apps/api/window";
+import { calls, type CallEvent } from "./call";
 import { crop, type Shape } from "./crop";
+import { notify } from "./notify";
 
 type Person = { id: number; name: string; avatar: string | null };
 type Profile = Person & { bio: string; banner: string | null; since: number };
@@ -120,6 +122,7 @@ function showNet() {
 async function follow(next: Status) {
   const before = status;
   status = next;
+  if (next.link !== "online") call.cut();
   if (next.link === "none" || next.link === "login") forget();
   showStatus();
   if (next.link === "online" && before.link !== "online") await refresh();
@@ -287,6 +290,7 @@ function showFriends() {
     $("#chat-name").textContent = friend.name;
     paint($("#chat-face"), friend);
     $("#chat-online").textContent = friend.online ? "En ligne" : "Hors ligne";
+    $<HTMLButtonElement>("#call").disabled = !friend.online || call.busy();
   }
 }
 
@@ -500,6 +504,7 @@ function receive(message: Message) {
   state.friends = [friend, ...state.friends.filter((other) => other !== friend)];
   if (!mine && !document.hasFocus()) {
     void getCurrentWindow().requestUserAttention(UserAttentionType.Informational);
+    notify(friend.id, friend.name, message.text);
   }
   if (!markRead()) showFriends();
 }
@@ -706,6 +711,15 @@ profileForm.addEventListener("submit", async (event) => {
   }, profileForm.querySelector<HTMLElement>(".error")!);
 });
 
+// Appels
+const call = calls(ask, (id) => state?.friends.find((friend) => friend.id === id), paint, showFriends, () => state?.me);
+$<HTMLButtonElement>("#call").addEventListener("click", async (event) => {
+  const friend = state?.friends.find(({ id }) => id === open);
+  if (!friend) return;
+  await act(event.currentTarget as HTMLButtonElement, () => call.start(friend), $("#send-error"));
+  showFriends();
+});
+
 // Menus qui naissent de leur bouton
 function closeMenus() {
   all(".menu.open").forEach((menu) => {
@@ -865,9 +879,16 @@ const loadAccounts = () => void showAccounts().catch((error) => ($("#accounts-no
 $("[data-view=server]").addEventListener("click", loadAccounts);
 $("#server-toggle").addEventListener("click", () => $("#accounts").replaceChildren());
 
+// Clic sur une notification
+await listen<number>("open-talk", ({ payload }) => {
+  if (!state?.friends.some(({ id }) => id === payload)) return;
+  $("[data-view=talk]").click();
+  if (open !== payload) void openTalk(payload);
+});
 await listen<Status>("status", ({ payload }) => follow(payload));
 await listen<{ event: string; data: never }>("server-event", ({ payload }) => {
   if (payload.event === "state") setState(payload.data);
   else if (payload.event === "message") receive(payload.data);
+  else if (payload.event === "call") call.event(payload.data as CallEvent);
 });
 await follow(await invoke<Status>("status"));

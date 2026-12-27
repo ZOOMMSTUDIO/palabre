@@ -114,8 +114,8 @@ async fn garbage_does_not_break_the_server() {
         json!("' OR 1=1 --"), json!("\u{0}\u{202e}é"), json!([]), json!([[{}]]), json!({}), json!("UklGRg=="), json!("====")
     ];
     let ops = ["state", "send", "history", "read", "profile", "image", "friend_ask", "friend_accept", "friend_remove",
-        "logout", "login", "register", "resume", "ping", "", "x"];
-    let keys = ["user", "text", "nonce", "before", "last", "bio", "avatar", "banner", "image", "name", "token", "id", "access", "password"];
+        "call_start", "call_accept", "call_signal", "call_end", "logout", "login", "register", "resume", "ping", "", "x"];
+    let keys = ["user", "text", "nonce", "before", "last", "bio", "avatar", "banner", "image", "name", "token", "call", "sdp", "id", "access", "password"];
     for signed in [false, true] {
         for _ in 0..6 {
             let mut c = connect(&server.invite()).await.unwrap();

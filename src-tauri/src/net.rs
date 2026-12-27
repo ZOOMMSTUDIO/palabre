@@ -25,6 +25,8 @@ pub const MAX_REQUEST: usize = 1024 * 1024;
 /// Taille maximale d'une réponse reçue par l'appli.
 pub const MAX_REPLY: usize = 4 * 1024 * 1024;
 
+const MAX_PACKET: usize = 2048;
+
 pub type Fingerprint = [u8; 32];
 pub type Key = [u8; 16];
 
@@ -49,6 +51,24 @@ pub async fn write_frame(to: &mut (impl AsyncWrite + Unpin), value: &Value) -> i
     frame.extend((data.len() as u32).to_be_bytes());
     frame.extend(data);
     to.write_all(&frame).await?;
+    to.flush().await
+}
+
+/// Un paquet de son = sa taille sur 2 octets, puis son contenu.
+pub async fn read_packet(from: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
+    let size = from.read_u16().await? as usize;
+    if size > MAX_PACKET {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "paquet trop gros"));
+    }
+    let mut data = vec![0; size];
+    from.read_exact(&mut data).await?;
+    Ok(data)
+}
+pub async fn write_packet(to: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> io::Result<()> {
+    let mut packet = Vec::with_capacity(data.len() + 2);
+    packet.extend((data.len() as u16).to_be_bytes());
+    packet.extend(data);
+    to.write_all(&packet).await?;
     to.flush().await
 }
 

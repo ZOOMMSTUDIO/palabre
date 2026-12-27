@@ -24,13 +24,51 @@
       </div>
     </header>
 
+    <div id="call-bar" class="call-bar" role="region" aria-label="Appel" inert>
+      <span id="call-me" class="face" title="Toi"></span>
+      <span id="call-face" class="face"></span>
+      <span id="call-name" class="name"></span>
+      <span id="call-state" class="note" role="status"></span>
+      <button id="mute" class="round" type="button" aria-pressed="false" aria-label="Couper le micro" title="Couper le micro">
+        <svg viewBox="0 0 24 24"><rect x="9" y="3.500" width="6" height="11" rx="3" /><path d="M5.500 11.500a6.500 6.500 0 0 0 13 0M12 18v3" /><path class="slash" d="M4 4l16 16" /></svg>
+      </button>
+      <button id="call-settings" class="round" type="button" aria-label="Micro et son" title="Micro et son">
+        <svg viewBox="0 0 24 24"><path d="M4 7h9M19 7h1M4 17h1M11 17h9" /><circle cx="16" cy="7" r="2.600" /><circle cx="8" cy="17" r="2.600" /></svg>
+      </button>
+      <button id="hang-up" class="round hang" type="button" aria-label="Raccrocher" title="Raccrocher">
+        <svg viewBox="0 0 24 24"><g transform="rotate(135 12 12)"><path d="M6.500 4h3l1.500 4-2 1.500a11 11 0 0 0 5.500 5.500l1.500-2 4 1.500v3a2 2 0 0 1-2 2A15.500 15.500 0 0 1 4.500 6a2 2 0 0 1 2-2z" /></g></svg>
+      </button>
+    </div>
+    <audio id="call-sound" hidden></audio>
+
     <main>
       <section id="view-home" class="view active">
         <time id="clock" class="clock"></time>
         <p id="date" class="date"></p>
       </section>
 
-      <section id="view-look" class="view" inert>
+      <section id="view-settings" class="view" inert>
+        <div class="card voice">
+          <h1>Voix</h1>
+          <label>Micro<select id="mic"></select></label>
+          <label>Sortie du son<select id="speaker"></select></label>
+          <label class="setting" for="volume"><span>Volume des appels</span><output id="volume-value" for="volume"></output></label>
+          <input id="volume" type="range" min="0" max="100" step="1" />
+          <div class="setting test">
+            <button id="mic-test" class="soft" type="button">Tester le micro</button>
+            <span id="level" class="level" aria-hidden="true"></span>
+          </div>
+          <p id="voice-note" class="note" role="status"></p>
+        </div>
+        <div class="card">
+          <h1>Notifications</h1>
+          <div class="choices">
+            <span class="knob"></span>
+            <label><input type="radio" name="notify" value="on" checked /><span>Activées</span></label>
+            <label><input type="radio" name="notify" value="off" /><span>Aucune</span></label>
+          </div>
+          <p class="note last">Pour les messages et les appels, quand Palabre n'est pas devant.</p>
+        </div>
         <div class="card">
           <h1>Apparence</h1>
           <label class="setting" for="transparency">
@@ -155,6 +193,9 @@
                   <span id="chat-face" class="face"></span>
                   <span id="chat-name" class="name"></span>
                   <span id="chat-online" class="note"></span>
+                </button>
+                <button id="call" class="round" type="button" aria-label="Appeler" title="Appeler">
+                  <svg viewBox="0 0 24 24"><path d="M6.500 4h3l1.500 4-2 1.500a11 11 0 0 0 5.500 5.500l1.500-2 4 1.500v3a2 2 0 0 1-2 2A15.500 15.500 0 0 1 4.500 6a2 2 0 0 1 2-2z" /></svg>
                 </button>
                 <div class="menu-slot">
                   <button class="round" type="button" aria-label="Options de la discussion" aria-expanded="false" data-menu>
@@ -282,6 +323,15 @@
       </form>
     </dialog>
 
+    <aside id="ring" class="toast ring" role="alertdialog" aria-label="Appel reçu" inert>
+      <span id="ring-face" class="face"></span>
+      <div><strong id="ring-name"></strong><p class="note">t'appelle</p></div>
+      <div class="row">
+        <button id="ring-yes" class="main" type="button">Accepter</button>
+        <button id="ring-no" class="soft" type="button">Refuser</button>
+      </div>
+    </aside>
+
     <aside id="toast" class="toast" aria-label="Mise à jour disponible" inert>
       <div class="setting">
         <strong>Nouvelle version</strong>
@@ -312,8 +362,8 @@
         <span class="tip">Mon serveur</span>
         <svg viewBox="0 0 24 24"><rect x="4" y="4.500" width="16" height="6.500" rx="1.800" /><rect x="4" y="13" width="16" height="6.500" rx="1.800" /><path d="M7.500 7.750h.01M7.500 16.250h.01" /></svg>
       </button>
-      <button type="button" data-view="look" aria-label="Apparence">
-        <span class="tip">Apparence</span>
+      <button type="button" data-view="settings" aria-label="Paramètres">
+        <span class="tip">Paramètres</span>
         <svg viewBox="0 0 24 24"><path d="M4 7h9M19 7h1M4 17h1M11 17h9" /><circle cx="16" cy="7" r="2.600" /><circle cx="8" cy="17" r="2.600" /></svg>
       </button>
       <span class="separator"></span>
