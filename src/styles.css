@@ -320,3 +320,24 @@ h2 { font-size: 14px; font-weight: 400; }
 #outside-note { margin: 4px 0 0; }
 @keyframes appear { from { opacity: 0; } }
 @keyframes profile-in { from { opacity: 0; transform: translateX(26px) scale(0.96); } }
+
+/* Recadrage */
+.crop { width: min(440px, 94vw); max-height: 94vh; margin: auto; padding: 20px; border: 1px solid var(--line); border-radius: 22px; background: #1b1b1e; color: var(--text); box-shadow: 0 24px 60px rgb(0 0 0 / 0.6); overflow: hidden auto; scrollbar-width: none; }
+.crop[open] { animation: crop-in 0.45s var(--spring); }
+.crop::backdrop { background: rgb(8 8 10 / 0.6); animation: appear 0.25s; }
+.crop h1 { margin-bottom: 14px; }
+#crop-stage { display: block; width: 100%; height: clamp(130px, 34vh, 280px); border-radius: 16px; background: #0e0e10; cursor: grab; touch-action: none; }
+#crop-stage:active { cursor: grabbing; }
+#crop-stage:focus-visible { outline: 1px solid rgb(255 255 255 / 0.35); }
+.crop-tools { display: grid; grid-template-columns: 1fr 132px; gap: 20px; align-items: center; margin: 16px 0; }
+.crop .quiet { margin: 0; }
+.crop input { margin-top: 12px; }
+.crop .note { margin: 10px 0 0; line-height: 1.4; }
+.crop .row > * { flex: 1; }
+/* Le même dessin que le profil, en petit */
+.mini { position: relative; height: 82px; }
+.mini canvas { display: block; }
+#mini-banner { width: 132px; height: 49.5px; border-radius: 9px; background: linear-gradient(135deg, #4a4a50, #26262a); }
+#mini-avatar { position: absolute; bottom: 2px; left: 41px; width: 50px; height: 50px; border-radius: 50%; background: linear-gradient(180deg, #55555b, #333338); box-shadow: 0 0 0 3px #1b1b1e; }
+#mini-letter { position: absolute; bottom: 2px; left: 41px; width: 50px; line-height: 50px; text-align: center; font-size: 19px; font-weight: 600; }
+@keyframes crop-in { from { opacity: 0; transform: translateY(22px) scale(0.94); } }

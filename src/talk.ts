@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { UserAttentionType, getCurrentWindow } from "@tauri-apps/api/window";
+import { crop, type Shape } from "./crop";
 
 type Person = { id: number; name: string; avatar: string | null };
 type Profile = Person & { bio: string; banner: string | null; since: number };
@@ -629,34 +630,21 @@ $("#profile-edit").addEventListener("click", () => {
   showProfile();
 });
 
-const shapes = {
-  avatar: { width: 256, height: 256, max: 150 * 1024 },
-  banner: { width: 960, height: 360, max: 400 * 1024 },
-};
-type Shape = keyof typeof shapes;
-/** Recadre au centre, réduit et convertit. Les infos cachées de la photo (lieu, appareil) disparaissent. */
-async function shrink(file: File, shape: Shape) {
+async function read(file: File) {
   if (file.type === "image/gif") throw "Les GIF arriveront plus tard. Choisis une image fixe.";
   if (file.size > 25 * 1024 * 1024) throw "Cette image est trop lourde : 25 Mo au maximum.";
-  const { width, height, max } = shapes[shape];
-  let source: ImageBitmap;
   try {
-    source = await createImageBitmap(file);
+    return await createImageBitmap(file);
   } catch {
     throw "Palabre n'arrive pas à lire cette image. Essaie en PNG ou en JPEG.";
   }
-  const scale = Math.max(width / source.width, height / source.height);
-  const canvas = make("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const context = canvas.getContext("2d")!;
-  context.imageSmoothingQuality = "high";
-  const [w, h] = [source.width * scale, source.height * scale];
-  context.drawImage(source, (width - w) / 2, (height - h) / 2, w, h);
-  source.close();
+}
+const heaviest = { avatar: 150 * 1024, banner: 400 * 1024 };
+/** Convertit en image légère. Les infos cachées de la photo (lieu, appareil) disparaissent. */
+async function pack(canvas: HTMLCanvasElement, shape: Shape) {
   for (const quality of [0.86, 0.7, 0.5, 0.3]) {
     const blob = await new Promise<Blob | null>((done) => canvas.toBlob(done, "image/webp", quality));
-    if (!blob || blob.size > max) continue;
+    if (!blob || blob.size > heaviest[shape]) continue;
     const reader = new FileReader();
     await new Promise((done) => {
       reader.onload = done;
@@ -686,11 +674,15 @@ fileInput.addEventListener("change", async () => {
   if (!file) return;
   const note = profileForm.querySelector(".error")!;
   try {
-    const image = await shrink(file, shape);
+    note.textContent = "";
+    // L'autre image, telle qu'elle est affichée en ce moment, complète l'aperçu
+    const other = shape === "avatar" ? $<HTMLImageElement>("#cover:not([hidden])") : $<HTMLImageElement>("#portrait img");
+    const canvas = await crop(await read(file), shape, other, initial(state?.me.name ?? ""));
+    if (!canvas) return;
+    const image = await pack(canvas, shape);
     if (!editing) return URL.revokeObjectURL(image.url);
     if (picked[shape]) URL.revokeObjectURL(picked[shape].url);
     picked[shape] = image;
-    note.textContent = "";
     showProfile();
   } catch (error) {
     note.textContent = String(error);
