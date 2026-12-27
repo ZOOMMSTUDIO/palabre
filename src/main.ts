@@ -121,8 +121,9 @@ blurChoices.forEach((choice) =>
 
 // Fond uni quand la fenêtre n'est pas active (Windows le fait déjà pour le verre dépoli)
 const setIdle = (idle: boolean) => document.documentElement.classList.toggle("idle", idle);
-win.onFocusChanged(({ payload: focused }) => setIdle(!focused));
-win.isFocused().then((focused) => setIdle(!focused));
+// L'état de départ vient de la page : c'est elle qui a le focus, donc win.isFocused() répond toujours non.
+// On le lit une fois l'écoute en place, pour ne rater aucun changement entre les deux.
+win.onFocusChanged(({ payload: focused }) => setIdle(!focused)).then(() => setIdle(!document.hasFocus()));
 
 // Les icônes se soulèvent selon la distance de la souris
 const dock = $(".dock");
