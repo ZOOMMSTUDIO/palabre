@@ -1,6 +1,7 @@
 //! Le petit serveur qui tourne dans le Palabre de la personne qui héberge.
 use crate::{
     db::{Asked, Change, Db},
+    guard::{Gate, Pace, Tries, good_name},
     image::{MAX_AVATAR, MAX_BANNER, acceptable},
     net::{self, Fingerprint, Invite, Key, MAX_REQUEST, MAX_STRANGER, read_frame, sha256, write_frame},
 };
@@ -24,16 +25,19 @@ use std::{
 use tokio::{
     io::AsyncReadExt,
     net::{TcpListener, TcpStream},
-    sync::{Notify, mpsc, watch},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch},
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
 
-const MAX_CONNECTIONS: usize = 64;
-const MAX_PER_ADDRESS: usize = 8;
-const MAX_TRIES: u32 = 5;
-const LOCKED_FOR: Duration = Duration::from_secs(60);
+const MAX_ACCOUNTS: i64 = 50;
+/// Connexions en même temps pour un même compte.
+const MAX_PEERS: usize = 4;
+/// Réponses en attente d'envoi : au-delà, on ne lit plus les demandes.
+const MAX_WAITING: usize = 4;
+const MAX_MESSAGES_A_DAY: u32 = 5000;
+const DAY: Duration = Duration::from_secs(24 * 3600);
 const SILENCE: Duration = Duration::from_secs(60);
 const MAX_TEXT: usize = 4000;
 const MAX_BIO: usize = 300;
@@ -50,9 +54,12 @@ pub struct Server {
 struct Shared {
     db: Mutex<Db>,
     online: Mutex<HashMap<i64, Vec<Peer>>>,
-    tries: Mutex<HashMap<IpAddr, (u32, Instant)>>,
-    /// Connexions ouvertes par adresse, pour que personne ne prenne toute la place.
-    places: Mutex<HashMap<IpAddr, usize>>,
+    tries: Mutex<Tries>,
+    gate: Mutex<Gate>,
+    /// Messages envoyés par compte depuis le début de la journée.
+    sent: Mutex<HashMap<i64, (u32, Instant)>>,
+    /// Vérifié quand le pseudo n'existe pas : la réponse prend le même temps.
+    decoy: String,
     /// La clé de l'invitation, demandée en premier.
     key: Key,
     /// Dernière fois que quelqu'un d'invité est arrivé d'Internet (0 : jamais).
@@ -65,9 +72,12 @@ struct Shared {
 #[derive(Clone)]
 struct Peer {
     id: u64,
-    out: mpsc::Sender<Value>,
+    out: mpsc::Sender<Waiting>,
     kick: Arc<Notify>,
 }
+
+/// Ce qui attend d'être envoyé. Une réponse garde sa place dans la file jusqu'à son départ.
+type Waiting = (Value, Option<OwnedSemaphorePermit>);
 
 /// Une erreur à montrer telle quelle à la personne.
 struct Refused(String);
@@ -111,6 +121,8 @@ impl Server {
             }
             None => {}
         }
+        db.end_old_sessions(now()).map_err(|e| broken(&e))?;
+        let decoy = hash("personne n'a ce mot de passe".into()).await.map_err(|e| e.0)?;
         let invite_key = invite_key(&db).map_err(|e| broken(&e))?;
         let (cert, key) = identity(folder).map_err(|e| broken(&e))?;
         let fingerprint = sha256(&cert);
@@ -119,7 +131,9 @@ impl Server {
             db: Mutex::new(db),
             online: Mutex::default(),
             tries: Mutex::default(),
-            places: Mutex::default(),
+            gate: Mutex::default(),
+            sent: Mutex::default(),
+            decoy,
             key: invite_key,
             outside: watch::Sender::new(0),
             checking: Default::default(),
@@ -143,6 +157,25 @@ impl Server {
     /// Prévient quand quelqu'un d'invité arrive d'Internet.
     pub fn outside(&self) -> watch::Receiver<i64> {
         self.shared.outside.subscribe()
+    }
+
+    /// Oublie la clé de l'invitation : une autre sera créée au prochain démarrage.
+    pub fn forget_invite(&self) -> Result<(), String> {
+        self.shared.db.lock().unwrap().forget_setting("invite").map_err(|e| Refused::from(e).0)
+    }
+
+    pub fn accounts(&self) -> Result<Value, String> {
+        self.shared.db.lock().unwrap().accounts().map_err(|e| Refused::from(e).0)
+    }
+    /// Un compte bloqué est coupé tout de suite et ne peut plus revenir.
+    pub fn block(&self, user: i64, blocked: bool) -> Result<(), String> {
+        self.shared.db.lock().unwrap().block(user, blocked).map_err(|e| Refused::from(e).0)?;
+        if blocked {
+            for peer in self.shared.online.lock().unwrap().get(&user).into_iter().flatten() {
+                peer.kick.notify_one();
+            }
+        }
+        Ok(())
     }
 
     pub async fn set_password(&self, password: String) -> Result<(), String> {
@@ -205,40 +238,36 @@ async fn listen(listener: TcpListener, acceptor: TlsAcceptor, shared: Arc<Shared
     loop {
         while connections.try_join_next().is_some() {}
         match listener.accept().await {
-            Ok((tcp, from)) if connections.len() < MAX_CONNECTIONS => {
+            Ok((tcp, from)) => {
                 // Sans place, la connexion est fermée aussitôt.
                 if let Some(place) = Place::take(&shared, from.ip().to_canonical()) {
                     connections.spawn(serve(tcp, place, acceptor.clone()));
                 }
             }
-            Ok(_) => {}
             Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
         }
     }
 }
 
-/// Une place occupée par une adresse, rendue toute seule à la fin de la connexion.
-struct Place(Arc<Shared>, IpAddr);
+/// Une place à l'entrée, rendue toute seule à la fin de la connexion.
+struct Place {
+    shared: Arc<Shared>,
+    ip: IpAddr,
+    invited: bool,
+}
 impl Place {
     fn take(shared: &Arc<Shared>, ip: IpAddr) -> Option<Self> {
-        let mut places = shared.places.lock().unwrap();
-        let used = places.entry(ip).or_default();
-        if *used >= MAX_PER_ADDRESS && !ip.is_loopback() {
-            return None;
-        }
-        *used += 1;
-        Some(Self(shared.clone(), ip))
+        let free = shared.gate.lock().unwrap().enter(ip, Instant::now());
+        free.then(|| Self { shared: shared.clone(), ip, invited: false })
+    }
+    fn invited(&mut self) {
+        self.invited = true;
+        self.shared.gate.lock().unwrap().invited(self.ip);
     }
 }
 impl Drop for Place {
     fn drop(&mut self) {
-        let mut places = self.0.places.lock().unwrap();
-        if let Some(used) = places.get_mut(&self.1) {
-            *used -= 1;
-            if *used == 0 {
-                places.remove(&self.1);
-            }
-        }
+        self.shared.gate.lock().unwrap().leave(self.ip, self.invited);
     }
 }
 
@@ -249,8 +278,8 @@ fn from_internet(ip: IpAddr) -> bool {
     }
 }
 
-async fn serve(tcp: TcpStream, place: Place, acceptor: TlsAcceptor) {
-    let (shared, ip) = (&place.0, place.1);
+async fn serve(tcp: TcpStream, mut place: Place, acceptor: TlsAcceptor) {
+    let (shared, ip) = (&place.shared.clone(), place.ip);
     let _ = tcp.set_nodelay(true);
     // Sans la clé de l'invitation, on ne va pas plus loin.
     let welcome = async {
@@ -260,22 +289,33 @@ async fn serve(tcp: TcpStream, place: Place, acceptor: TlsAcceptor) {
         // Comparer les empreintes : le temps de réponse ne dit rien sur la clé.
         (sha256(&key) == sha256(&shared.key)).then_some(tls)
     };
-    let Ok(Some(tls)) = timeout(Duration::from_secs(10), welcome).await else { return };
+    let Ok(Some(tls)) = timeout(Duration::from_secs(6), welcome).await else { return };
+    place.invited();
     if from_internet(ip) {
         shared.outside.send_replace(now());
     }
     let (mut input, mut output) = tokio::io::split(tls);
-    let (out, mut waiting) = mpsc::channel::<Value>(256);
+    let (out, mut waiting) = mpsc::channel::<Waiting>(256);
     let peer = Peer { id: shared.next.fetch_add(1, Ordering::Relaxed), out, kick: Arc::default() };
     let mut user = None;
 
     let reading = async {
         // Le temps d'identification est limité, sinon n'importe qui pourrait garder la place.
         let opened = Instant::now();
+        let mut pace = Pace::new(opened);
+        let replies = Arc::new(Semaphore::new(MAX_WAITING));
         loop {
             let max = if user.is_some() { MAX_REQUEST } else { MAX_STRANGER };
             let Ok(Ok(request)) = timeout(SILENCE, read_frame(&mut input, max)).await else { break };
-            let id = request["id"].clone();
+            let cost = match text(&request, "op") {
+                "profile" => 10.0,
+                "image" | "history" => 2.0,
+                _ => 1.0,
+            };
+            tokio::time::sleep(pace.take(cost, Instant::now())).await;
+            let Ok(place) = replies.clone().acquire_owned().await else { break };
+            // Seulement un nombre : le serveur ne renvoie jamais tel quel ce qu'on lui envoie.
+            let id = request["id"].as_u64();
             let result = match user {
                 Some(me) => shared.answer(me, &request),
                 None if opened.elapsed() > Duration::from_secs(15 * 60) => break,
@@ -289,13 +329,13 @@ async fn serve(tcp: TcpStream, place: Place, acceptor: TlsAcceptor) {
                 Ok(data) => json!({ "id": id, "ok": data }),
                 Err(Refused(text)) => json!({ "id": id, "error": text }),
             };
-            if peer.out.send(reply).await.is_err() {
+            if peer.out.send((reply, Some(place))).await.is_err() {
                 break;
             }
         }
     };
     let writing = async {
-        while let Some(value) = waiting.recv().await {
+        while let Some((value, _place)) = waiting.recv().await {
             let sent = timeout(Duration::from_secs(20), write_frame(&mut output, &value)).await;
             if !matches!(sent, Ok(Ok(()))) {
                 break;
@@ -341,27 +381,33 @@ impl Shared {
         match text(request, "op") {
             "resume" => {
                 let token = BASE64_URL_SAFE_NO_PAD.decode(text(request, "token")).unwrap_or_default();
-                let me = self.db.lock().unwrap().session(&sha256(&token))?;
+                let me = self.db.lock().unwrap().session(&sha256(&token), now())?;
                 Ok((me.ok_or("session")?, Value::Null))
             }
             op @ ("login" | "register") => {
                 let _one = self.checking.lock().await;
-                self.check_tries(ip)?;
                 let (name, password) = (text(request, "name").trim(), text(request, "password"));
+                // Une empreinte, pour que le pseudo essayé ne prenne pas de place en mémoire.
+                let who = [ip.to_string(), BASE64_STANDARD.encode(sha256(name.to_lowercase().as_bytes()))];
+                let who = &who[..if op == "login" { 2 } else { 1 }];
+                self.check_tries(who)?;
                 let me = if op == "login" { self.login(name, password).await } else {
                     self.register(name, password, text(request, "access")).await
                 }?;
                 let Some(me) = me else {
-                    self.failed(ip);
+                    let mut tries = self.tries.lock().unwrap();
+                    who.iter().for_each(|who| tries.failed(who, Instant::now()));
                     return Err(if op == "login" { "Pseudo ou mot de passe incorrect." } else {
                         "Le mot de passe d'accès du serveur est incorrect."
                     }.into());
                 };
-                self.tries.lock().unwrap().remove(&ip);
+                if self.db.lock().unwrap().is_blocked(me)? {
+                    return Err("Ce compte a été bloqué par la personne qui héberge.".into());
+                }
                 let mut token = [0; 32];
                 getrandom::fill(&mut token).map_err(|_| "Connexion impossible. Réessaie.")?;
                 // Le serveur ne garde que l'empreinte du jeton.
-                self.db.lock().unwrap().add_session(&sha256(&token), me)?;
+                self.db.lock().unwrap().add_session(&sha256(&token), me, now())?;
                 Ok((me, json!({ "token": BASE64_URL_SAFE_NO_PAD.encode(token) })))
             }
             "ping" => Err("ping".into()),
@@ -370,8 +416,9 @@ impl Shared {
     }
 
     async fn login(&self, name: &str, password: &str) -> Result<Option<i64>, Refused> {
-        let Some((id, hash)) = self.db.lock().unwrap().user_by_name(name)? else { return Ok(None) };
-        Ok(matches(password.into(), hash).await.then_some(id))
+        let known = self.db.lock().unwrap().user_by_name(name)?;
+        let (id, hash) = known.map_or((None, self.decoy.clone()), |(id, hash)| (Some(id), hash));
+        Ok(if matches(password.into(), hash).await { id } else { None })
     }
 
     async fn register(&self, name: &str, password: &str, access: &str) -> Result<Option<i64>, Refused> {
@@ -379,10 +426,10 @@ impl Shared {
         if !matches(access.into(), expected).await {
             return Ok(None);
         }
-        let size = name.chars().count();
-        if !(2..=20).contains(&size)
-            || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))
-        {
+        if self.db.lock().unwrap().count_users()? >= MAX_ACCOUNTS {
+            return Err("Ce serveur est complet.".into());
+        }
+        if !good_name(name) {
             return Err("Le pseudo doit faire 2 à 20 caractères : lettres, chiffres, espace, point ou tiret.".into());
         }
         let hash = hash(password.into()).await?;
@@ -390,20 +437,15 @@ impl Shared {
         Ok(Some(added.ok_or("Ce pseudo est déjà pris.")?))
     }
 
-    fn check_tries(&self, ip: IpAddr) -> Result<(), Refused> {
+    fn check_tries(&self, who: &[String]) -> Result<(), Refused> {
         let mut tries = self.tries.lock().unwrap();
-        tries.retain(|_, (_, last)| last.elapsed() < LOCKED_FOR);
-        match tries.get(&ip) {
-            Some((count, _)) if *count >= MAX_TRIES => {
-                Err("Trop d'essais ratés. Attends une minute, puis réessaie.".into())
+        match who.iter().filter_map(|who| tries.wait(who, Instant::now())).max() {
+            Some(left) => {
+                let minutes = left.as_secs().div_ceil(60);
+                Err(Refused(format!("Trop d'essais ratés. Réessaie dans {minutes} min.")))
             }
-            _ => Ok(()),
+            None => Ok(()),
         }
-    }
-    fn failed(&self, ip: IpAddr) {
-        let mut tries = self.tries.lock().unwrap();
-        let entry = tries.entry(ip).or_insert((0, Instant::now()));
-        *entry = (entry.0 + 1, Instant::now());
     }
 
     fn enter(&self, me: i64, peer: &Peer) {
@@ -411,6 +453,9 @@ impl Shared {
             let mut online = self.online.lock().unwrap();
             let peers = online.entry(me).or_default();
             peers.push(peer.clone());
+            if peers.len() > MAX_PEERS {
+                peers[0].kick.notify_one();
+            }
             peers.len() == 1
         };
         if first {
@@ -432,7 +477,7 @@ impl Shared {
     fn push(&self, to: i64, event: &str, data: Value) {
         for peer in self.online.lock().unwrap().get(&to).into_iter().flatten() {
             // File pleine : cette connexion ne suit plus, on la coupe et elle se reconnectera.
-            if peer.out.try_send(json!({ "event": event, "data": data })).is_err() {
+            if peer.out.try_send((json!({ "event": event, "data": data }), None)).is_err() {
                 peer.kick.notify_one();
             }
         }
@@ -451,6 +496,21 @@ impl Shared {
     fn refresh_friends(&self, me: i64) {
         let friends = self.db.lock().unwrap().friend_ids(me).unwrap_or_default();
         friends.into_iter().for_each(|friend| self.refresh(friend));
+    }
+
+    /// Empêche un ami, ou son PC piraté, de remplir le disque.
+    fn count_message(&self, me: i64) -> Result<(), Refused> {
+        let mut sent = self.sent.lock().unwrap();
+        let (count, since) = sent.entry(me).or_insert((0, Instant::now()));
+        if since.elapsed() >= DAY {
+            (*count, *since) = (0, Instant::now());
+        }
+        *count += 1;
+        if *count > MAX_MESSAGES_A_DAY {
+            *count = MAX_MESSAGES_A_DAY;
+            return Err("Tu as envoyé trop de messages aujourd'hui.".into());
+        }
+        Ok(())
     }
 
     fn answer(&self, me: i64, request: &Value) -> Reply {
@@ -503,6 +563,7 @@ impl Shared {
                     if !db.are_friends(me, other)? {
                         return Err("Vous n'êtes plus amis : le message n'est pas parti.".into());
                     }
+                    self.count_message(me)?;
                     db.add_message(me, other, text, now(), nonce)?
                 };
                 if new {

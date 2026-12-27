@@ -1,10 +1,13 @@
 mod app;
 mod db;
 mod duckdns;
+mod guard;
 mod image;
 mod link;
 mod net;
 mod server;
+#[cfg(test)]
+mod attacks;
 #[cfg(test)]
 mod tests;
 
@@ -13,6 +16,7 @@ use tauri::{Manager, WindowEvent};
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(only_our_pages())
         .setup(|app| app::setup(app).map_err(Into::into))
         .invoke_handler(tauri::generate_handler![
             app::status,
@@ -26,6 +30,9 @@ pub fn run() {
             app::host_password,
             app::host_settings,
             app::open_link,
+            app::host_renew,
+            app::host_accounts,
+            app::host_block,
         ])
         .on_window_event(|window, event| {
             // Fenêtre réduite : on demande au moteur web de rendre la mémoire dont il n'a pas besoin.
@@ -39,6 +46,17 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("erreur au lancement de Palabre");
+}
+
+/// La fenêtre n'affiche que l'appli : un lien ou un fichier déposé dedans ne peut pas la remplacer.
+fn only_our_pages<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    tauri::plugin::Builder::new("pages")
+        .on_navigation(|_, url| {
+            url.scheme() == "tauri"
+                || url.host_str() == Some("tauri.localhost")
+                || (cfg!(debug_assertions) && url.host_str() == Some("localhost"))
+        })
+        .build()
 }
 
 #[cfg(windows)]

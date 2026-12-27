@@ -1,7 +1,7 @@
 //! La connexion de l'appli au serveur : elle s'ouvre, se surveille et se rouvre toute seule.
 use crate::net::{ConnectError, Invite, MAX_REPLY, connect, read_frame, write_frame};
 use serde_json::{Value, json};
-use std::{collections::HashMap, sync::Mutex, time::Duration};
+use std::{collections::HashMap, sync::Mutex, sync::atomic::{AtomicBool, Ordering}, time::{Duration, Instant}};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::{Notify, mpsc, oneshot},
@@ -45,15 +45,21 @@ impl Link {
         loop {
             match connect(&invite).await {
                 Ok(stream) => {
-                    pause = 1;
+                    let (opened, heard) = (Instant::now(), AtomicBool::new(false));
                     let (calls, waiting) = mpsc::channel(64);
                     *self.calls.lock().unwrap() = Some(calls);
                     tokio::select! {
-                        _ = pump(stream, waiting, |event| host.event(event)) => {}
+                        _ = pump(stream, waiting, &heard, |event| host.event(event)) => {}
                         _ = self.resume(host) => {}
                     }
                     *self.calls.lock().unwrap() = None;
-                    host.status("offline");
+                    // Coupé aussitôt : on n'insiste pas, le serveur nous prendrait pour une attaque.
+                    if opened.elapsed() > Duration::from_secs(20) {
+                        pause = 1;
+                    }
+                    // Raccroché sans un mot : la clé de l'invitation n'est plus la bonne.
+                    let refused = !heard.load(Ordering::Relaxed) && opened.elapsed() < Duration::from_secs(5);
+                    host.status(if refused { "refused" } else { "offline" });
                 }
                 Err(ConnectError::Off) => host.status("offline"),
                 Err(ConnectError::Wrong) => host.status("wrong"),
@@ -91,6 +97,7 @@ impl Link {
 async fn pump(
     stream: impl AsyncRead + AsyncWrite,
     mut calls: mpsc::Receiver<Call>,
+    heard: &AtomicBool,
     on_event: impl Fn(Value),
 ) {
     let (mut input, mut output) = tokio::io::split(stream);
@@ -120,6 +127,7 @@ async fn pump(
     let reading = async {
         // Le serveur répond à chaque « ping » : 50 secondes de silence veulent dire qu'il n'est plus là.
         while let Ok(Ok(mut frame)) = timeout(Duration::from_secs(50), read_frame(&mut input, MAX_REPLY)).await {
+            heard.store(true, Ordering::Relaxed);
             if frame["event"].is_string() {
                 on_event(frame);
             } else if let Some(answer) =

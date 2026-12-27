@@ -341,3 +341,10 @@ h2 { font-size: 14px; font-weight: 400; }
 #mini-avatar { position: absolute; bottom: 2px; left: 41px; width: 50px; height: 50px; border-radius: 50%; background: linear-gradient(180deg, #55555b, #333338); box-shadow: 0 0 0 3px #1b1b1e; }
 #mini-letter { position: absolute; bottom: 2px; left: 41px; width: 50px; line-height: 50px; text-align: center; font-size: 19px; font-weight: 600; }
 @keyframes crop-in { from { opacity: 0; transform: translateY(22px) scale(0.94); } }
+
+/* Comptes du serveur */
+.accounts { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; }
+.accounts li { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 36px; font-size: 13px; }
+.accounts span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.accounts .soft, #renew { flex: none; justify-self: start; }
+#renew { margin-top: 10px; }

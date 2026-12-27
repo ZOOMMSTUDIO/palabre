@@ -11,7 +11,7 @@ type Message = { id: number; from: number; to: number; text: string; at: number 
 type Page = { messages: Message[]; more: boolean };
 type Talk = { messages: Map<number, Message>; more: boolean };
 type Status = {
-  link: "none" | "connecting" | "login" | "online" | "offline" | "wrong";
+  link: "none" | "connecting" | "login" | "online" | "offline" | "wrong" | "refused";
   host: boolean;
   server: {
     on: boolean;
@@ -48,7 +48,7 @@ const drafts = new Map<number, string>();
 // Ce qui s'affiche selon la connexion
 function showStatus() {
   const { link, host, server } = status;
-  const cut = link === "offline" || link === "wrong" || link === "connecting";
+  const cut = link === "offline" || link === "wrong" || link === "refused" || link === "connecting";
   const stopped = host && !server.on;
   $("#welcome").hidden = link !== "none";
   $("#sign").hidden = link !== "login";
@@ -63,6 +63,9 @@ function showStatus() {
   } else if (link === "wrong") {
     title = "Ce n'est pas le bon serveur";
     detail = "Celui qui répond ne correspond pas à ton invitation. Demande une nouvelle invitation.";
+  } else if (link === "refused") {
+    title = "Ton invitation ne marche plus";
+    detail = "Elle a sans doute été changée. Demande la nouvelle, puis clique sur « Changer de serveur » pour la coller. Ton compte est gardé.";
   } else if (link === "connecting" || link === "online") {
     title = "Connexion…";
     detail = "";
@@ -829,6 +832,38 @@ $<HTMLFormElement>("#new-access").addEventListener("submit", async (event) => {
     note.textContent = "Mot de passe changé.";
   }
 });
+
+sure($<HTMLButtonElement>("#renew"), () => "Confirmer : l'ancienne ne marchera plus", () => invoke("host_renew"), $("#renew-note"));
+
+type Account = { id: number; name: string; blocked: boolean };
+async function showAccounts() {
+  if (!status.server.on) return $("#accounts").replaceChildren();
+  const accounts = await invoke<Account[]>("host_accounts");
+  $("#accounts").replaceChildren(
+    ...accounts.map(({ id, name, blocked }) => {
+      const line = document.createElement("li");
+      const who = document.createElement("span");
+      who.textContent = blocked ? `${name} (bloqué)` : name;
+      line.append(who);
+      if (id !== state?.me.id) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "soft";
+        button.textContent = blocked ? "Débloquer" : "Bloquer";
+        const work = async () => {
+          await invoke("host_block", { user: id, blocked: !blocked });
+          await showAccounts();
+        };
+        sure(button, () => "Confirmer", work, $("#accounts-note"));
+        line.append(button);
+      }
+      return line;
+    }),
+  );
+}
+const loadAccounts = () => void showAccounts().catch((error) => ($("#accounts-note").textContent = String(error)));
+$("[data-view=server]").addEventListener("click", loadAccounts);
+$("#server-toggle").addEventListener("click", () => $("#accounts").replaceChildren());
 
 await listen<Status>("status", ({ payload }) => follow(payload));
 await listen<{ event: string; data: never }>("server-event", ({ payload }) => {

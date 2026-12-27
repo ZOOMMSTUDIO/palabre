@@ -6,6 +6,8 @@ use std::path::Path;
 pub struct Db(Connection);
 
 const PAGE: i64 = 40;
+/// Une connexion gardée s'oublie après 90 jours sans servir.
+const SESSION: i64 = 90 * 24 * 3600 * 1000;
 
 #[derive(Debug, PartialEq)]
 pub enum Asked {
@@ -49,6 +51,17 @@ impl Db {
                  COMMIT;",
             )?;
         }
+        // Comptes bloqués et date des connexions gardées.
+        if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 2 {
+            db.execute_batch(
+                "BEGIN;
+                 ALTER TABLE users ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE sessions ADD COLUMN used INTEGER NOT NULL DEFAULT 0;
+                 UPDATE sessions SET used = CAST(strftime('%s', 'now') AS INTEGER) * 1000;
+                 PRAGMA user_version = 2;
+                 COMMIT;",
+            )?;
+        }
         Ok(Self(db))
     }
 
@@ -57,6 +70,36 @@ impl Db {
     }
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
         self.0.execute("INSERT OR REPLACE INTO settings VALUES (?1, ?2)", [key, value])?;
+        Ok(())
+    }
+
+    pub fn forget_setting(&self, key: &str) -> Result<()> {
+        self.0.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
+    pub fn count_users(&self) -> Result<i64> {
+        self.0.query_row("SELECT count(*) FROM users", [], |r| r.get(0))
+    }
+    pub fn accounts(&self) -> Result<Value> {
+        self.0
+            .prepare_cached("SELECT id, name, blocked FROM users ORDER BY name_key")?
+            .query_map([], |r| {
+                Ok(json!({
+                    "id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?, "blocked": r.get::<_, bool>(2)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>>>()
+            .map(Value::from)
+    }
+    pub fn is_blocked(&self, user: i64) -> Result<bool> {
+        self.0.query_row("SELECT blocked FROM users WHERE id = ?1", [user], |r| r.get(0))
+    }
+    pub fn block(&self, user: i64, blocked: bool) -> Result<()> {
+        self.0.execute("UPDATE users SET blocked = ?2 WHERE id = ?1", params![user, blocked])?;
+        if blocked {
+            self.0.execute("DELETE FROM sessions WHERE user = ?1", [user])?;
+        }
         Ok(())
     }
 
@@ -76,14 +119,31 @@ impl Db {
             .optional()
     }
 
-    pub fn add_session(&self, token: &[u8; 32], user: i64) -> Result<()> {
-        self.0.execute("INSERT INTO sessions VALUES (?1, ?2)", params![token.as_slice(), user])?;
+    /// Garde les 10 connexions les plus récentes de chaque compte.
+    pub fn add_session(&self, token: &[u8; 32], user: i64, now: i64) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO sessions (token, user, used) VALUES (?1, ?2, ?3)",
+            params![token.as_slice(), user, now],
+        )?;
+        self.0.execute(
+            "DELETE FROM sessions WHERE user = ?1 AND token NOT IN
+                (SELECT token FROM sessions WHERE user = ?1 ORDER BY used DESC, rowid DESC LIMIT 10)",
+            [user],
+        )?;
         Ok(())
     }
-    pub fn session(&self, token: &[u8; 32]) -> Result<Option<i64>> {
+    pub fn session(&self, token: &[u8; 32], now: i64) -> Result<Option<i64>> {
         self.0
-            .query_row("SELECT user FROM sessions WHERE token = ?1", [token.as_slice()], |r| r.get(0))
+            .query_row(
+                "UPDATE sessions SET used = ?2 WHERE token = ?1 AND used > ?2 - ?3 RETURNING user",
+                params![token.as_slice(), now, SESSION],
+                |r| r.get(0),
+            )
             .optional()
+    }
+    pub fn end_old_sessions(&self, now: i64) -> Result<()> {
+        self.0.execute("DELETE FROM sessions WHERE used <= ?1 - ?2", [now, SESSION])?;
+        Ok(())
     }
     pub fn end_session(&self, token: &[u8; 32]) -> Result<()> {
         self.0.execute("DELETE FROM sessions WHERE token = ?1", [token.as_slice()])?;
@@ -145,9 +205,10 @@ impl Db {
         let (mut friends, mut incoming, mut outgoing) = (vec![], vec![], vec![]);
         let mut query = self.0.prepare_cached(&format!(
             "SELECT {PERSON}, f.accepted, f.asker = ?1,
-                (SELECT count(*) FROM messages m WHERE m.sender = u.id AND m.receiver = ?1
+                (SELECT count(*) FROM (SELECT 1 FROM messages m WHERE m.sender = u.id AND m.receiver = ?1
                     AND min(m.sender, m.receiver) = min(?1, u.id) AND max(m.sender, m.receiver) = max(?1, u.id)
-                    AND m.id > coalesce((SELECT last FROM reads WHERE user = ?1 AND friend = u.id), 0)),
+                    AND m.id > coalesce((SELECT last FROM reads WHERE user = ?1 AND friend = u.id), 0)
+                    LIMIT 100)),
                 (SELECT coalesce(max(m.id), 0) FROM messages m
                     WHERE min(m.sender, m.receiver) = min(?1, u.id) AND max(m.sender, m.receiver) = max(?1, u.id))
              FROM friends f JOIN users u ON u.id = CASE f.asker WHEN ?1 THEN f.other ELSE f.asker END

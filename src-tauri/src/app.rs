@@ -393,6 +393,10 @@ pub fn open_link(url: String) -> Result<(), String> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err("Seuls les liens web peuvent s'ouvrir.".into());
     }
+    // « https://banque.fr@pirate.fr » mène chez pirate.fr : un vrai lien n'a pas besoin de ça.
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Ce lien cache sa vraie adresse.".into());
+    }
     tauri_plugin_opener::open_url(url, None::<&str>).map_err(|e| format!("Impossible d'ouvrir le lien : {e}"))
 }
 
@@ -400,6 +404,36 @@ pub fn open_link(url: String) -> Result<(), String> {
 pub async fn host_password(palabre: Shared<'_>, password: String) -> Result<(), String> {
     match &*palabre.server.lock().await {
         Some(server) => server.set_password(password).await,
+        None => Err("Démarre d'abord le serveur.".into()),
+    }
+}
+
+/// Change la clé de l'invitation : l'ancienne ne sert plus à rien. Les amis recollent la nouvelle.
+#[tauri::command]
+pub async fn host_renew(palabre: Shared<'_>) -> Result<(), String> {
+    match &*palabre.server.lock().await {
+        Some(server) => server.forget_invite()?,
+        None => return Err("Démarre d'abord le serveur.".into()),
+    }
+    palabre.stop_server().await;
+    palabre.start_server(None).await?;
+    palabre.follow();
+    palabre.tell();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn host_accounts(palabre: Shared<'_>) -> Result<Value, String> {
+    match &*palabre.server.lock().await {
+        Some(server) => server.accounts(),
+        None => Err("Démarre d'abord le serveur.".into()),
+    }
+}
+
+#[tauri::command]
+pub async fn host_block(palabre: Shared<'_>, user: i64, blocked: bool) -> Result<(), String> {
+    match &*palabre.server.lock().await {
+        Some(server) => server.block(user, blocked),
         None => Err("Démarre d'abord le serveur.".into()),
     }
 }

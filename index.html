@@ -220,6 +220,9 @@
             <input id="invite" type="text" readonly aria-label="Invitation" />
             <button id="copy" class="main" type="button">Copier</button>
           </div>
+          <p class="note">Si elle est tombée entre de mauvaises mains, change-la : l'ancienne ne marchera plus, et tes amis devront coller la nouvelle.</p>
+          <button id="renew" class="soft" type="button">Changer l'invitation</button>
+          <p id="renew-note" class="error" role="status"></p>
         </div>
         <div class="card">
           <h2>Qui peut se connecter</h2>
@@ -246,6 +249,12 @@
             <button class="main" type="submit">Changer</button>
           </form>
           <p id="access-note" class="error" role="status"></p>
+        </div>
+        <div class="card">
+          <h2>Comptes</h2>
+          <p class="note">Un compte bloqué est déconnecté tout de suite et ne peut plus revenir. Ses messages restent.</p>
+          <ul id="accounts" class="accounts"></ul>
+          <p id="accounts-note" class="error" role="status"></p>
         </div>
       </section>
     </main>

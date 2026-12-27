@@ -11,19 +11,19 @@ use std::{
 };
 use tokio::io::AsyncWriteExt;
 
-const ACCESS: &str = "acces-de-test";
+pub const ACCESS: &str = "acces-de-test";
 
 /// Un dossier vide, effacé à la fin du test.
-struct Folder(PathBuf);
+pub struct Folder(PathBuf);
 impl Folder {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let mut id = [0; 8];
         getrandom::fill(&mut id).unwrap();
         let path = std::env::temp_dir().join(format!("palabre-test-{:x}", u64::from_ne_bytes(id)));
         std::fs::create_dir(&path).unwrap();
         Self(path)
     }
-    async fn server(&self) -> Server {
+    pub async fn server(&self) -> Server {
         Server::start(&self.0, 0, false, Some(ACCESS.into())).await.unwrap()
     }
 }
@@ -55,7 +55,7 @@ impl Host for Seen {
 }
 
 /// Une appli complète, sans la fenêtre.
-struct App {
+pub struct App {
     link: Arc<Link>,
     seen: Arc<Seen>,
     task: tokio::task::JoinHandle<()>,
@@ -66,7 +66,7 @@ impl Drop for App {
     }
 }
 impl App {
-    async fn open(invite: Invite, token: Option<String>) -> Self {
+    pub async fn open(invite: Invite, token: Option<String>) -> Self {
         let (link, seen) = (Arc::new(Link::default()), Arc::new(Seen::default()));
         *seen.token.lock().unwrap() = token;
         let (l, s) = (link.clone(), seen.clone());
@@ -75,22 +75,22 @@ impl App {
         app.until(|seen| !seen.status.lock().unwrap().is_empty()).await;
         app
     }
-    async fn new(server: &Server, name: &str) -> Self {
+    pub async fn new(server: &Server, name: &str) -> Self {
         let app = Self::open(server.invite(), None).await;
         app.sign("register", name, "motdepasse", ACCESS).await.unwrap();
         app
     }
-    async fn sign(&self, op: &str, name: &str, password: &str, access: &str) -> Result<(), String> {
+    pub async fn sign(&self, op: &str, name: &str, password: &str, access: &str) -> Result<(), String> {
         let request = json!({ "op": op, "name": name, "password": password, "access": access });
         self.link.sign_in(request, &*self.seen).await
     }
-    async fn ask(&self, request: Value) -> Result<Value, String> {
+    pub async fn ask(&self, request: Value) -> Result<Value, String> {
         self.link.call(request).await
     }
-    async fn state(&self) -> Value {
+    pub async fn state(&self) -> Value {
         self.ask(json!({ "op": "state" })).await.unwrap()
     }
-    async fn id(&self) -> Value {
+    pub async fn id(&self) -> Value {
         self.state().await["me"]["id"].clone()
     }
     async fn until(&self, ready: impl Fn(&Seen) -> bool) {
@@ -102,12 +102,15 @@ impl App {
         }
         panic!("rien reçu : {:?} {:?}", self.seen.status, self.seen.events);
     }
-    fn last_status(&self) -> &'static str {
+    pub fn token(&self) -> Option<String> {
+        self.seen.token.lock().unwrap().clone()
+    }
+    pub fn last_status(&self) -> &'static str {
         self.seen.status.lock().unwrap().last().unwrap()
     }
 }
 
-async fn befriend(a: &App, b: &App, b_name: &str) {
+pub async fn befriend(a: &App, b: &App, b_name: &str) {
     a.ask(json!({ "op": "friend_ask", "name": b_name })).await.unwrap();
     b.ask(json!({ "op": "friend_accept", "user": a.id().await })).await.unwrap();
 }
