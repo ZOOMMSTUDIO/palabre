@@ -112,7 +112,10 @@ function makeTab(id: number) {
     settings = false;
     void browse("show", { id });
   };
-  box.addEventListener("click", open);
+  box.addEventListener("click", () => {
+    if (!dragged) open();
+  });
+  box.addEventListener("pointerdown", (event) => grab(event, id, box));
   box.addEventListener("keydown", (event) => {
     if (event.key === "Enter" && event.target === box) open();
   });
@@ -121,6 +124,61 @@ function makeTab(id: number) {
   box.addEventListener("auxclick", (event) => event.button === 1 && void browse("close", { id }));
   return box;
 }
+/** Attraper un onglet : il suit la souris, les autres s'écartent, puis il se pose avec un petit rebond. */
+let dragged = false;
+function grab(down: PointerEvent, id: number, box: HTMLElement) {
+  dragged = false;
+  if (down.button !== 0 || (down.target as Element).closest(".close-tab")) return;
+  const boxes = state.tabs.map((tab) => drawn.get(tab.id)!);
+  const places = boxes.map((one) => ({ left: one.offsetLeft - boxes[0].offsetLeft, width: one.offsetWidth }));
+  const from = boxes.indexOf(box);
+  const step = places[from].width + 5;
+  const scroll = strip.scrollLeft;
+  let to = from;
+  const move = (event: PointerEvent) => {
+    const far = event.clientX - down.clientX;
+    if (!dragged) {
+      if (Math.abs(far) < 6) return;
+      dragged = true;
+      box.setPointerCapture(down.pointerId);
+      strip.classList.add("moving");
+      box.classList.add("held");
+    }
+    const last = places[places.length - 1];
+    const x = Math.max(-places[from].left, Math.min(far + strip.scrollLeft - scroll, last.left + last.width - places[from].left - places[from].width));
+    box.style.transform = `translateX(${x}px)`;
+    const middle = places[from].left + x + places[from].width / 2;
+    to = places.filter(({ left, width }, index) => index !== from && left + width / 2 < middle).length;
+    boxes.forEach((one, index) => {
+      if (one === box) return;
+      const shift = index > from && index <= to ? -step : index < from && index >= to ? step : 0;
+      one.style.transform = shift ? `translateX(${shift}px)` : "";
+    });
+  };
+  const drop = () => {
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", drop);
+    window.removeEventListener("pointercancel", drop);
+    if (!dragged) return;
+    const before = box.getBoundingClientRect().left;
+    strip.classList.remove("moving");
+    boxes.forEach((one) => (one.style.transform = ""));
+    // Un onglet a pu s'ouvrir ou se fermer pendant ce temps
+    const at = state.tabs.findIndex((tab) => tab.id === id);
+    if (at >= 0) {
+      state.tabs.splice(to, 0, ...state.tabs.splice(at, 1));
+      showTabs();
+      void browse("move", { id, to });
+    }
+    const gap = before - box.getBoundingClientRect().left;
+    const landing = box.animate([{ transform: `translateX(${gap}px)` }, { transform: "none" }], { duration: 380, easing: "cubic-bezier(0.22, 1.4, 0.36, 1)" });
+    landing.onfinish = () => box.classList.remove("held");
+  };
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", drop);
+  window.addEventListener("pointercancel", drop);
+}
+
 /** L'icône du site, ou sa première lettre. */
 function paint(place: HTMLElement, { icon, title, url }: Site) {
   if (place.dataset.icon === icon && (icon || place.dataset.title === title)) return;
@@ -257,7 +315,6 @@ const reload = () => browse(current()?.loading ? "stop" : "reload");
 $("#reload").addEventListener("click", reload);
 $("#new-tab").addEventListener("click", newTab);
 $("#go-home").addEventListener("click", home);
-$("#bar-fullscreen").addEventListener("click", () => $("#fullscreen").click());
 $("#open-settings").addEventListener("click", () => openSettings(!settings));
 $("#bar-update").addEventListener("click", () => openSettings(true));
 $("[data-view=home]").addEventListener("click", () => (current()?.url && settings ? openSettings(false) : home()));
@@ -289,43 +346,158 @@ function toggleFavorite() {
   if (!tab?.url) return;
   const at = favorites.findIndex(({ url }) => url === tab.url);
   if (at >= 0) favorites.splice(at, 1);
-  else favorites.push({ url: tab.url, title: tab.title, icon: smallIcon(tab.icon) });
+  else {
+    favorites.push({ url: tab.url, title: tab.title, icon: smallIcon(tab.icon) });
+    // On montre où il est arrivé
+    favoritePage = pageCount() - 1;
+  }
   keepFavorites();
 }
 $("#star").addEventListener("click", toggleFavorite);
+const PER_PAGE = 5;
+const pages = $("#pages");
+const dots = $("#dots");
+let favoritePage = 0;
+const pageCount = () => Math.max(1, Math.ceil(favorites.length / PER_PAGE));
 function showFavorites() {
   $("#no-favorites").hidden = favorites.length > 0;
-  $("#favorites").replaceChildren(
-    ...favorites.map((favorite) => {
+  const boxes = favorites.map((favorite) => {
+    const box = document.createElement("div");
+    box.className = "favorite";
+    const open = document.createElement("button");
+    open.type = "button";
+    open.title = favorite.title || favorite.url;
+    const icon = document.createElement("span");
+    icon.className = "icon";
+    paint(icon, favorite);
+    const name = document.createElement("span");
+    name.className = "title";
+    name.textContent = favorite.title || site(favorite.url);
+    open.append(icon, name);
+    open.addEventListener("click", () => go(favorite.url));
+    const drop = document.createElement("button");
+    drop.type = "button";
+    drop.className = "close-tab";
+    drop.title = "Enlever";
+    drop.setAttribute("aria-label", `Enlever ${name.textContent} des favoris`);
+    drop.innerHTML = '<svg viewBox="0 0 12 12"><path d="M3.500 3.500l5 5M8.500 3.500l-5 5" /></svg>';
+    drop.addEventListener("click", () => {
+      favorites.splice(favorites.indexOf(favorite), 1);
+      keepFavorites();
+    });
+    box.append(open, drop);
+    return box;
+  });
+  const count = pageCount();
+  pages.replaceChildren(
+    ...Array.from({ length: count }, (_, page) => {
       const box = document.createElement("div");
-      box.className = "favorite";
-      const open = document.createElement("button");
-      open.type = "button";
-      open.title = favorite.title || favorite.url;
-      const icon = document.createElement("span");
-      icon.className = "icon";
-      paint(icon, favorite);
-      const name = document.createElement("span");
-      name.className = "title";
-      name.textContent = favorite.title || site(favorite.url);
-      open.append(icon, name);
-      open.addEventListener("click", () => go(favorite.url));
-      const drop = document.createElement("button");
-      drop.type = "button";
-      drop.className = "close-tab";
-      drop.title = "Enlever";
-      drop.setAttribute("aria-label", `Enlever ${name.textContent} des favoris`);
-      drop.innerHTML = '<svg viewBox="0 0 12 12"><path d="M3.500 3.500l5 5M8.500 3.500l-5 5" /></svg>';
-      drop.addEventListener("click", () => {
-        favorites.splice(favorites.indexOf(favorite), 1);
-        keepFavorites();
-      });
-      box.append(open, drop);
+      box.className = "page-of-favorites";
+      box.append(...boxes.slice(page * PER_PAGE, (page + 1) * PER_PAGE));
       return box;
     }),
   );
+  dots.hidden = count < 2;
+  const pill = document.createElement("span");
+  pill.className = "pill";
+  dots.replaceChildren(
+    pill,
+    ...Array.from({ length: count }, (_, page) => {
+      const dot = document.createElement("button");
+      dot.type = "button";
+      dot.setAttribute("aria-label", `Favoris, page ${page + 1}`);
+      dot.addEventListener("click", () => showFavoritePage(page));
+      return dot;
+    }),
+  );
+  showFavoritePage(favoritePage);
 }
+/** Glisse jusqu'à une page. Sur la pastille, l'avant part d'abord et l'arrière rattrape. */
+function showFavoritePage(next: number) {
+  const page = Math.max(0, Math.min(next, pageCount() - 1));
+  dots.classList.toggle("backward", page < favoritePage);
+  favoritePage = page;
+  pages.style.transform = `translateX(${-100 * page}%)`;
+  dots.style.setProperty("--page", String(page));
+  dots.style.setProperty("--after", String(pageCount() - 1 - page));
+  [...pages.children].forEach((box, index) => ((box as HTMLElement).inert = index !== page));
+  dots.querySelectorAll("button").forEach((dot, index) => dot.setAttribute("aria-current", String(index === page)));
+}
+// Glisser à la souris, ou tourner la molette
+const favoritesBox = $("#favorites");
+let swiped = false;
+favoritesBox.addEventListener("pointerdown", (down) => {
+  swiped = false;
+  if (down.button !== 0 || pageCount() < 2) return;
+  const width = favoritesBox.clientWidth;
+  let far = 0;
+  const move = (event: PointerEvent) => {
+    far = event.clientX - down.clientX;
+    if (!swiped) {
+      if (Math.abs(far) < 6) return;
+      swiped = true;
+      favoritesBox.setPointerCapture(down.pointerId);
+      pages.classList.add("held");
+    }
+    // Au bord, ça résiste
+    const edge = (favoritePage === 0 && far > 0) || (favoritePage === pageCount() - 1 && far < 0);
+    pages.style.transform = `translateX(calc(${-100 * favoritePage}% + ${edge ? far / 4 : far}px))`;
+  };
+  const drop = () => {
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", drop);
+    window.removeEventListener("pointercancel", drop);
+    if (!swiped) return;
+    setTimeout(() => (swiped = false));
+    pages.classList.remove("held");
+    showFavoritePage(favoritePage + (far < -width / 6 ? 1 : far > width / 6 ? -1 : 0));
+  };
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", drop);
+  window.addEventListener("pointercancel", drop);
+});
+favoritesBox.addEventListener(
+  "click",
+  (event) => {
+    if (swiped) event.stopPropagation();
+  },
+  true,
+);
+let wheeled = 0;
+favoritesBox.addEventListener(
+  "wheel",
+  (event) => {
+    const far = event.deltaX || event.deltaY;
+    if (Math.abs(far) < 8 || pageCount() < 2 || performance.now() - wheeled < 350) return;
+    wheeled = performance.now();
+    showFavoritePage(favoritePage + Math.sign(far));
+  },
+  { passive: true },
+);
 showFavorites();
+
+// Téléchargements : l'anneau du bouton avance, le détail est dans la petite fenêtre
+const downloadsButton = $("#downloads");
+function openDownloads(focus: boolean) {
+  downloadsButton.hidden = false;
+  const { right, bottom } = downloadsButton.getBoundingClientRect();
+  void browse("downloads", { right, top: bottom + 8, focus });
+}
+downloadsButton.addEventListener("click", () => openDownloads(true));
+type Download = { received: number; total: number; state: string };
+await listen<Download[]>("downloads", ({ payload }) => {
+  const running = payload.filter(({ state }) => state === "running" || state === "paused");
+  downloadsButton.hidden = !payload.length;
+  downloadsButton.classList.toggle("busy", running.length > 0);
+  const total = running.reduce((sum, { total }) => sum + Math.max(total, 0), 0);
+  const received = running.reduce((sum, { received }) => sum + received, 0);
+  downloadsButton.style.setProperty("--part", String(total ? Math.min(received / total, 1) : 0.25));
+});
+await listen("download", () => {
+  downloadsButton.hidden = false;
+  downloadsButton.animate([{ transform: "none" }, { transform: "scale(1.35)", offset: 0.35 }, { transform: "none" }], { duration: 520, easing: "cubic-bezier(0.22, 1.4, 0.36, 1)" });
+  if (!state.full) openDownloads(false);
+});
 
 // Raccourcis : les mêmes depuis une page (envoyés par l'appli) et depuis l'interface
 function shortcut(key: string, shift: boolean) {
@@ -335,13 +507,14 @@ function shortcut(key: string, shift: boolean) {
   else if (key === "w") void browse("close", { id: active });
   else if (key === "l") void typeIn(current()?.url && !settings ? addressBox : searchBox);
   else if (key === "d") toggleFavorite();
-  else if (key === "F11") $("#fullscreen").click();
+  else if (key === "j") openDownloads(true);
+  else if (key === "F11") $("#bar-fullscreen").click();
   else if (key === "Tab") void browse("show", { id: tabs[(at + (shift ? tabs.length - 1 : 1)) % tabs.length].id });
   else if (/^[1-9]$/.test(key)) {
     const tab = key === "9" ? tabs.at(-1) : tabs[Number(key) - 1];
     if (tab) void browse("show", { id: tab.id });
   } else return false;
-  if (key !== "l" && key !== "d" && key !== "F11") settings = false;
+  if (!["l", "d", "j", "F11"].includes(key)) settings = false;
   return true;
 }
 window.addEventListener("keydown", (event) => {

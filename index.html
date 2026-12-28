@@ -15,7 +15,14 @@
         <svg viewBox="0 0 24 24"><path d="M12 6v12M6 12h12" /></svg>
       </button>
       <div class="grip" data-tauri-drag-region></div>
+      <button id="downloads" class="round downloads" type="button" aria-label="Téléchargements" title="Téléchargements (Ctrl+J)" hidden>
+        <svg class="ring" viewBox="0 0 32 32"><circle cx="16" cy="16" r="14.500" pathLength="100" /></svg>
+        <svg viewBox="0 0 24 24"><path d="M12 5v9M8 10.500l4 4 4-4M5.500 18.500h13" /></svg>
+      </button>
       <div class="window-buttons">
+        <button id="pin" type="button" aria-label="Garder au premier plan" aria-pressed="false" title="Garder au premier plan">
+          <svg viewBox="0 0 12 12"><path d="M4.300 1.800h3.400l-.4 3.200 1.700 1.900H3l1.700-1.900zM6 6.900v3.500" /></svg>
+        </button>
         <button id="win-min" type="button" aria-label="Réduire" title="Réduire">
           <svg viewBox="0 0 12 12"><path d="M2.5 6h7" /></svg>
         </button>
@@ -74,7 +81,8 @@
           <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6" /><path d="M15.500 15.500L20 20" /></svg>
           <input name="text" type="text" autocomplete="off" spellcheck="false" />
         </form>
-        <div id="favorites" class="favorites" aria-label="Favoris"></div>
+        <div id="favorites" class="favorites" aria-label="Favoris"><div id="pages" class="pages"></div></div>
+        <div id="dots" class="dots" aria-label="Pages de favoris"></div>
         <p id="no-favorites" class="hint">Ouvre un site et clique sur l'étoile : il apparaîtra ici.</p>
       </section>
 
@@ -159,15 +167,6 @@
       <button type="button" data-view="settings" aria-label="Paramètres">
         <span class="tip">Paramètres</span>
         <svg viewBox="0 0 24 24"><path d="M4 7h9M19 7h1M4 17h1M11 17h9" /><circle cx="16" cy="7" r="2.600" /><circle cx="8" cy="17" r="2.600" /></svg>
-      </button>
-      <span class="separator"></span>
-      <button type="button" id="pin" aria-label="Garder au premier plan" aria-pressed="false">
-        <span class="tip">Garder au premier plan</span>
-        <svg viewBox="0 0 24 24"><path d="M9 4h6l-.8 6 3.300 3.500h-11L9.800 10zM12 13.500V20" /></svg>
-      </button>
-      <button type="button" id="fullscreen" aria-label="Plein écran" aria-pressed="false">
-        <span class="tip">Plein écran</span>
-        <svg viewBox="0 0 24 24"><path d="M4 9V5.500A1.500 1.500 0 0 1 5.500 4H9M15 4h3.500A1.500 1.500 0 0 1 20 5.500V9M20 15v3.500a1.500 1.500 0 0 1-1.500 1.500H15M9 20H5.500A1.500 1.500 0 0 1 4 18.500V15" /></svg>
       </button>
     </nav>
   </body>

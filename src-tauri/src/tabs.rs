@@ -3,7 +3,7 @@
 //!
 //! Tout se passe sur le fil principal. Un appel au moteur web peut déclencher aussitôt un événement :
 //! on ne garde donc jamais `BROWSER` emprunté pendant un de ces appels.
-use crate::{address, shield};
+use crate::{address, downloads, panel, shield};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -52,6 +52,9 @@ struct Tab {
     /// La page a commencé à s'afficher : avant, on laisse voir la fenêtre plutôt qu'un carré blanc.
     #[serde(skip)]
     drawn: bool,
+    /// Ouvert par un site, pas par la personne.
+    #[serde(skip)]
+    asked: bool,
     #[serde(skip)]
     hidden_since: Option<Instant>,
 }
@@ -76,6 +79,8 @@ struct Browser {
     full: bool,
     closed: Vec<String>,
     told: Option<Instant>,
+    /// Onglets fermés dont un téléchargement continue : gardés, cachés et muets, jusqu'à sa fin.
+    parked: Vec<(u64, ICoreWebView2Controller)>,
 }
 thread_local! {
     static BROWSER: RefCell<Browser> = RefCell::default();
@@ -98,6 +103,10 @@ pub enum Action {
     Reopen,
     Close { id: u64 },
     Show { id: u64 },
+    /// Déplace un onglet à cette place.
+    Move { id: u64, to: usize },
+    /// Montre les téléchargements sous leur bouton.
+    Downloads { right: f64, top: f64, focus: bool },
     Go { text: String, engine: String },
     Home,
     Back,
@@ -171,6 +180,16 @@ pub fn act(app: &AppHandle, action: Action) {
         }
         Action::Close { id } => close(app, id),
         Action::Show { id } => show(app, id),
+        Action::Move { id, to } => with(|b| {
+            if let Some(from) = b.tabs.iter().position(|tab| tab.id == id) {
+                let tab = b.tabs.remove(from);
+                b.tabs.insert(to.min(b.tabs.len()), tab);
+            }
+        }),
+        Action::Downloads { right, top, focus } => {
+            panel::downloads(app, right, top, focus);
+            return;
+        }
         Action::Go { text, engine } => {
             if let Some(url) = address::resolve(&text, &engine) {
                 go(app, active, &url);
@@ -183,7 +202,7 @@ pub fn act(app: &AppHandle, action: Action) {
                 std::mem::replace(tab, Tab { id, ..Tab::default() }).view
             });
             if let Some(old) = old {
-                let _ = unsafe { old.Close() };
+                drop_view(active, old);
             }
         }
         Action::Back => _ = page().map(|page| unsafe { page.GoBack() }),
@@ -220,6 +239,7 @@ pub fn act(app: &AppHandle, action: Action) {
         }
         Action::State => {
             let _ = app.emit_to("main", "shield", shield::status());
+            downloads::tell(app);
         }
     }
     tell(app);
@@ -293,7 +313,7 @@ fn go(app: &AppHandle, id: u64, url: &str) {
     }
 }
 
-fn focus() {
+pub fn focus() {
     if let Some(view) = view(with(|b| b.active)) {
         let _ = unsafe { view.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
     }
@@ -335,7 +355,7 @@ fn close(app: &AppHandle, id: u64) {
         (old.view, next)
     });
     if let Some(old) = old {
-        let _ = unsafe { old.Close() };
+        drop_view(id, old);
     }
     if let Some(next) = next {
         full(app, false);
@@ -476,7 +496,7 @@ fn try_create(app: &AppHandle, id: u64, asked: Option<Asked>) -> Result<()> {
     }
 }
 
-fn read(get: impl FnOnce(*mut PWSTR) -> Result<()>) -> String {
+pub fn read(get: impl FnOnce(*mut PWSTR) -> Result<()>) -> String {
     let mut text = PWSTR::null();
     if get(&mut text).is_ok() { take_pwstr(text) } else { String::new() }
 }
@@ -491,6 +511,15 @@ fn prepare(app: &AppHandle, id: u64, view: &ICoreWebView2Controller, page: &ICor
         let profile = page.cast::<ICoreWebView2_13>()?.Profile()?;
         profile.SetPreferredColorScheme(COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK)?;
 
+        panel::menus(app, view, true)?;
+        let me = app.clone();
+        let moved = FocusChangedEventHandler::create(Box::new(move |_, _| {
+            panel::check_active(&me);
+            Ok(())
+        }));
+        view.add_GotFocus(&moved, &mut token)?;
+        view.add_LostFocus(&moved, &mut token)?;
+        downloads::watch(app, id, page)?;
         // Chaque requête de la page passe par le bouclier.
         let me = app.clone();
         page.cast::<ICoreWebView2_22>()?.AddWebResourceRequestedFilterWithRequestSourceKinds(
@@ -692,6 +721,7 @@ fn prepare(app: &AppHandle, id: u64, view: &ICoreWebView2Controller, page: &ICor
                 let asked = Asked(args.clone(), args.GetDeferral()?);
                 let new = with(|b| {
                     let new = add(b, if url.is_empty() { "about:blank".into() } else { url });
+                    b.tabs.iter_mut().filter(|tab| tab.id == new).for_each(|tab| tab.asked = true);
                     if !behind {
                         b.active = new;
                     }
@@ -741,7 +771,7 @@ fn prepare(app: &AppHandle, id: u64, view: &ICoreWebView2Controller, page: &ICor
                 let name = match (ctrl, key) {
                     (false, 0x7A) => "F11".into(),
                     (true, 0x09) => "Tab".into(),
-                    (true, 0x31..=0x39 | 0x44 | 0x4C | 0x54 | 0x57) => {
+                    (true, 0x31..=0x39 | 0x44 | 0x4A | 0x4C | 0x54 | 0x57) => {
                         char::from(key as u8).to_ascii_lowercase().to_string()
                     }
                     _ => return Ok(()),
@@ -776,8 +806,41 @@ thread_local! {
     static HELD: RefCell<Vec<(u64, Asked)>> = RefCell::default();
 }
 
+fn drop_view(id: u64, view: ICoreWebView2Controller) {
+    unsafe {
+        if downloads::busy(id) {
+            let _ = view.SetIsVisible(false);
+            if let Ok(page) = view.CoreWebView2().and_then(|page| page.cast::<ICoreWebView2_8>()) {
+                let _ = page.SetIsMuted(true);
+            }
+            with(|b| b.parked.push((id, view)));
+        } else {
+            let _ = view.Close();
+        }
+    }
+}
+/// Un téléchargement vient de finir : son onglet, s'il est déjà fermé, peut vraiment partir.
+pub fn downloaded(app: &AppHandle, id: u64) {
+    if !downloads::busy(id) {
+        later(app, move |_| {
+            let done: Vec<_> = with(|b| b.parked.extract_if(.., |(tab, _)| *tab == id).collect());
+            for (_, view) in done {
+                let _ = unsafe { view.Close() };
+            }
+        });
+    }
+}
+
+/// Un onglet ouvert seulement pour télécharger n'a rien à montrer : il se referme.
+pub fn downloading(app: &AppHandle, id: u64) {
+    let empty = with(|b| b.tabs.len() > 1 && b.tabs.iter().any(|tab| tab.id == id && tab.asked && !tab.drawn));
+    if empty {
+        later(app, move |app| close(app, id));
+    }
+}
+
 /// Au prochain tour du fil principal, jamais pendant l'événement en cours.
-fn later(app: &AppHandle, work: impl FnOnce(&AppHandle) + Send + 'static) {
+pub fn later(app: &AppHandle, work: impl FnOnce(&AppHandle) + Send + 'static) {
     let app = app.clone();
     std::thread::spawn(move || {
         let me = app.clone();

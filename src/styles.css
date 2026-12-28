@@ -124,7 +124,6 @@ h2 { font-size: 14px; font-weight: 400; }
 .dock button[aria-pressed="true"] { background: linear-gradient(180deg, #f2f2f5, #c9c9cf); color: #17171a; }
 .dock svg { width: 23px; stroke-width: 1.7; }
 .dock button[aria-current]::after { content: ""; position: absolute; bottom: -7px; width: 4px; height: 4px; border-radius: 50%; background: #e2e2e7; }
-.separator { align-self: center; width: 1px; height: 32px; background: var(--line); }
 .tip {
   position: absolute; bottom: calc(100% + 10px); left: 50%; padding: 5px 10px; border-radius: 9px;
   background: #1b1b1e; border: 1px solid var(--line); color: var(--text); font-size: 12px; white-space: nowrap; pointer-events: none;
@@ -181,6 +180,16 @@ select { width: 100%; height: 38px; padding: 0 10px; border-radius: 12px; border
 @keyframes tab-in { from { opacity: 0; transform: scale(0.7); } }
 @keyframes turn { to { transform: rotate(1turn); } }
 
+.tabs.moving .tab:not(.held) { transition: transform 0.32s var(--spring), background 0.25s; }
+.tab.held { z-index: 2; transition: none; box-shadow: 0 6px 18px rgb(0 0 0 / 0.45); }
+.window-buttons #pin svg { width: 14px; stroke-width: 1; }
+.window-buttons #pin[aria-pressed="true"] { background: #e2e2e7; color: #17171a; }
+.downloads { position: relative; }
+.downloads .ring { stroke-linecap: butt; position: absolute; inset: 0; width: 32px; fill: none; stroke-width: 2.500; transform: rotate(-90deg); opacity: 0; transition: opacity 0.3s; }
+.downloads .ring circle { stroke-dasharray: calc(var(--part, 0) * 100) 100; transition: stroke-dasharray 0.3s ease-out; }
+.downloads.busy .ring { opacity: 1; }
+.downloads.busy svg:not(.ring) { width: 15px; }
+
 /* Barre d'adresse */
 .bar { flex: none; display: flex; align-items: center; gap: 4px; padding: 0 8px 8px; }
 .bar > .round { background: rgb(28 28 31 / 0.55); }
@@ -213,7 +222,16 @@ select { width: 100%; height: 38px; padding: 0 10px; border-radius: 12px; border
 .search svg { flex: none; width: 20px; stroke-width: 1.9; color: var(--muted); }
 .search input { flex: 1; min-width: 0; border: 0; outline: 0; background: none; color: var(--text); font: 15px "Segoe UI Variable Text", "Segoe UI", sans-serif; user-select: text; text-overflow: ellipsis; }
 ::placeholder { color: var(--muted); }
-.favorites { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; width: min(620px, 90vw); margin-top: 26px; }
+.favorites { width: min(510px, 92vw); margin-top: 20px; padding-top: 6px; overflow: hidden; touch-action: none; }
+.pages { display: flex; transition: transform 0.55s cubic-bezier(0.22, 1.18, 0.36, 1); }
+.pages.held { transition: none; }
+.page-of-favorites { flex: 0 0 100%; display: flex; justify-content: center; gap: clamp(0px, 1.4vw, 10px); }
+.dots { position: relative; display: flex; margin-top: 10px; }
+.dots button { display: grid; place-items: center; width: 20px; height: 20px; padding: 0; }
+.dots button::after { content: ""; width: 7px; height: 7px; border-radius: 50%; background: rgb(255 255 255 / 0.38); box-shadow: 0 0 4px rgb(0 0 0 / 0.4); transition: background 0.2s, transform 0.3s var(--spring); }
+.dots button:hover::after { background: rgb(255 255 255 / 0.75); transform: scale(1.25); }
+.pill { position: absolute; top: 6.500px; height: 7px; left: calc(var(--page) * 20px + 2px); right: calc(var(--after) * 20px + 2px); border-radius: 4px; background: #fff; pointer-events: none; z-index: 1; transition: right 0.2s var(--smooth), left 0.45s cubic-bezier(0.3, 1.35, 0.5, 1) 0.07s; }
+.dots.backward .pill { transition: left 0.2s var(--smooth), right 0.45s cubic-bezier(0.3, 1.35, 0.5, 1) 0.07s; }
 .favorite { position: relative; width: 92px; }
 .favorite > button:first-child { display: grid; justify-items: center; gap: 8px; width: 100%; padding: 8px 4px; border-radius: 16px; font-size: 12px; text-shadow: var(--halo); transition: transform 0.35s var(--spring); }
 .favorite > button:first-child:hover { transform: translateY(-5px); }

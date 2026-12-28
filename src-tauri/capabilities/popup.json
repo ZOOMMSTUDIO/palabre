@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "popup",
+  "description": "La petite fenêtre des menus : seulement écouter l'appli",
+  "windows": ["popup"],
+  "permissions": ["core:event:default"]
+}

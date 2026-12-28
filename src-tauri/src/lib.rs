@@ -1,4 +1,6 @@
 mod address;
+mod downloads;
+mod panel;
 mod shield;
 #[cfg(windows)]
 mod tabs;
@@ -23,14 +25,29 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(only_our_pages())
         .setup(|app| {
-            tabs::setup(&app.get_webview_window("main").ok_or("fenêtre absente")?)?;
+            let main = app.get_webview_window("main").ok_or("fenêtre absente")?;
+            tabs::setup(&main)?;
+            downloads::setup(app.handle());
+            panel::setup(app.handle(), &main)?;
             shield::start(app.handle());
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![browse, focus_ui])
+        .invoke_handler(tauri::generate_handler![browse, focus_ui, panel::panel])
         .on_window_event(|window, event| {
-            if matches!(event, WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
-                tabs::place(window.app_handle());
+            let app = window.app_handle();
+            match (window.label(), event) {
+                ("main", WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) => {
+                    panel::close(app);
+                    tabs::place(app);
+                }
+                ("main", WindowEvent::Moved(_)) => panel::close(app),
+                ("main", WindowEvent::Focused(_)) => panel::check_active(app),
+                ("popup", WindowEvent::Focused(false)) => {
+                    panel::close(app);
+                    panel::check_active(app);
+                }
+                ("main", WindowEvent::Destroyed) => app.exit(0),
+                _ => {}
             }
         })
         .run(tauri::generate_context!())

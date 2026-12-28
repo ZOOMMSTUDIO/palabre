@@ -1,4 +1,5 @@
 import { getVersion } from "@tauri-apps/api/app";
+import { listen } from "@tauri-apps/api/event";
 import { Effect, getCurrentWindow } from "@tauri-apps/api/window";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 
@@ -18,12 +19,12 @@ pin.addEventListener("click", async () => {
   pin.setAttribute("aria-pressed", String(next));
 });
 
-const fullscreen = $("#fullscreen");
-async function setFullscreen(next: boolean) {
+const fullscreen = $("#bar-fullscreen");
+fullscreen.addEventListener("click", async () => {
+  const next = !(await win.isFullscreen());
   await win.setFullscreen(next);
-  for (const button of [fullscreen, $("#bar-fullscreen")]) button.setAttribute("aria-pressed", String(next));
-}
-fullscreen.addEventListener("click", async () => setFullscreen(!(await win.isFullscreen())));
+  fullscreen.setAttribute("aria-pressed", String(next));
+});
 
 // Transparence, gardée d'un lancement à l'autre
 const slider = $<HTMLInputElement>("#transparency");
@@ -105,7 +106,8 @@ blurChoices.forEach((choice) =>
 const setIdle = (idle: boolean) => document.documentElement.classList.toggle("idle", idle);
 // L'état de départ vient de la page : c'est elle qui a le focus, donc win.isFocused() répond toujours non.
 // On le lit une fois l'écoute en place, pour ne rater aucun changement entre les deux.
-win.onFocusChanged(({ payload: focused }) => setIdle(!focused)).then(() => setIdle(!document.hasFocus()));
+// Ensuite c'est l'appli qui le dit : écrire dans un site ou ouvrir un menu, c'est toujours être dans Palabre.
+listen<boolean>("active", ({ payload }) => setIdle(!payload)).then(() => setIdle(!document.hasFocus()));
 
 // Les icônes se soulèvent selon la distance de la souris
 const dock = $(".dock");
