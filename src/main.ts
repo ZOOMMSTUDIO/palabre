@@ -10,21 +10,6 @@ $("#win-min").addEventListener("click", () => win.minimize());
 $("#win-max").addEventListener("click", () => win.toggleMaximize());
 $("#win-close").addEventListener("click", () => win.close());
 
-// Changement de page
-const tabs = document.querySelectorAll<HTMLButtonElement>("[data-view]");
-tabs.forEach((tab) =>
-  tab.addEventListener("click", () => {
-    tabs.forEach((other) => {
-      const active = other === tab;
-      const view = $(`#view-${other.dataset.view}`);
-      view.classList.toggle("active", active);
-      view.inert = !active;
-      if (active) other.setAttribute("aria-current", "page");
-      else other.removeAttribute("aria-current");
-    });
-  }),
-);
-
 // Premier plan et plein écran
 const pin = $("#pin");
 pin.addEventListener("click", async () => {
@@ -36,12 +21,9 @@ pin.addEventListener("click", async () => {
 const fullscreen = $("#fullscreen");
 async function setFullscreen(next: boolean) {
   await win.setFullscreen(next);
-  fullscreen.setAttribute("aria-pressed", String(next));
+  for (const button of [fullscreen, $("#bar-fullscreen")]) button.setAttribute("aria-pressed", String(next));
 }
 fullscreen.addEventListener("click", async () => setFullscreen(!(await win.isFullscreen())));
-window.addEventListener("keydown", async (event) => {
-  if (event.key === "Escape" && (await win.isFullscreen())) await setFullscreen(false);
-});
 
 // Transparence, gardée d'un lancement à l'autre
 const slider = $<HTMLInputElement>("#transparency");
@@ -173,6 +155,7 @@ async function searchUpdate() {
       setUpdateButtons("idle", "Mettre à jour");
       setUpdateText(`La version ${found.version} est disponible.`);
       showToast(true);
+      $("#bar-update").hidden = false;
     } else {
       setUpdateText("Palabre est à jour.");
     }
