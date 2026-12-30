@@ -242,3 +242,22 @@ select { width: 100%; height: 38px; padding: 0 10px; border-radius: 12px; border
 .favorite:is(:hover, :focus-within) .close-tab { opacity: 1; }
 .hint { margin-top: 26px; font-size: 13px; color: color-mix(in srgb, var(--text) calc(var(--clear) * 100%), var(--muted)); text-shadow: var(--halo); }
 .dock { margin-top: 8px; }
+
+/* Recherche dans la page : un petit rond avec une loupe, qui se déroule en champ */
+.find { flex: none; display: flex; align-items: center; width: 32px; height: 32px; border-radius: 16px; overflow: hidden; background: rgb(28 28 31 / 0.55); border: 1px solid transparent; transition: width 0.45s cubic-bezier(0.22, 1.18, 0.36, 1), background 0.25s, border-color 0.25s; }
+.find.open { width: min(270px, 40vw); background: rgb(20 20 23 / 0.82); border-color: var(--line); }
+.find.open:focus-within { border-color: rgb(255 255 255 / 0.4); }
+.find .round { width: 30px; height: 30px; }
+.find-inside { flex: 1; display: flex; align-items: center; min-width: 0; opacity: 0; visibility: hidden; transform: translateX(14px); transition: opacity 0.15s, transform 0.4s var(--spring), visibility 0s 0.2s; }
+.find.open .find-inside { opacity: 1; visibility: visible; transform: none; transition-delay: 0.08s, 0.08s, 0s; }
+.find input { flex: 1; width: 0; min-width: 0; height: 30px; padding: 0 4px; border: 0; outline: 0; background: none; color: var(--text); font: 13px "Segoe UI Variable Text", "Segoe UI", sans-serif; user-select: text; }
+.found { flex: none; padding: 0 4px; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.find.none .found { color: #ffb3a1; }
+
+/* Paramètres */
+#view-settings { place-content: start center; padding-top: 6px; }
+.under { margin: 22px 0 12px; }
+.note.last { margin-bottom: 0; }
+.note.first { margin-top: 0; }
+.main:active { transform: scale(0.95); }
+.soft.danger { background: #c93a3a; color: #fff; }

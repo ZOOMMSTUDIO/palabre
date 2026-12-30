@@ -43,6 +43,8 @@ struct Panel {
     at: POINT,
     /// Les téléchargements s'accrochent par leur coin droit, et ne prennent pas toujours le clavier.
     corner: bool,
+    /// Les propositions restent sous la barre d'adresse, sans jamais prendre le clavier.
+    below: bool,
     focus: bool,
     open: bool,
 }
@@ -116,6 +118,8 @@ pub enum Action {
     Cancel { id: u64 },
     Clear,
     Refresh,
+    /// Une proposition cliquée.
+    Choose { index: u32 },
 }
 /// Le côté d'où le panneau grandit.
 #[derive(Serialize, Default)]
@@ -195,7 +199,7 @@ pub fn menus(app: &AppHandle, view: &ICoreWebView2Controller, page: bool) -> Res
                 let menu = Menu { deferral: args.GetDeferral()?, args, page };
                 let (old, turn) = PANEL.with_borrow_mut(|p| {
                     p.turn += 1;
-                    (p.at, p.corner, p.focus) = (at, false, true);
+                    (p.at, p.corner, p.focus, p.below) = (at, false, true, false);
                     (p.menu.replace(menu), p.turn)
                 });
                 finish(old, None);
@@ -263,13 +267,35 @@ pub fn downloads(app: &AppHandle, right: f64, top: f64, focus: bool) {
         }
         p.turn += 1;
         p.at = POINT { x: corner.x + (right * scale) as i32, y: corner.y + (top * scale) as i32 };
-        (p.corner, p.focus) = (true, focus);
+        (p.corner, p.focus, p.below) = (true, focus, false);
         Some((p.menu.take(), p.turn))
     });
     let Some((menu, turn)) = old else { return };
     finish(menu, None);
     let _ = app.emit_to("popup", "panel", serde_json::json!({ "turn": turn, "focus": focus }));
     downloads::tell(app);
+}
+
+/// Montre les propositions sous la barre d'adresse, ou les cache s'il n'y en a pas.
+pub fn suggest(app: &AppHandle, left: f64, top: f64, width: f64, items: serde_json::Value, at: i32) {
+    if items.as_array().is_none_or(Vec::is_empty) {
+        // Un menu a pu les remplacer entre-temps : lui reste.
+        if PANEL.with_borrow_mut(|p| std::mem::take(&mut p.below)) {
+            let _ = app.emit_to("popup", "close", ());
+        }
+        return;
+    }
+    let Some(main) = app.get_webview_window("main") else { return };
+    let (Ok(corner), Ok(scale)) = (main.inner_position(), main.scale_factor()) else { return };
+    let (menu, turn) = PANEL.with_borrow_mut(|p| {
+        p.turn += 1;
+        p.at = POINT { x: corner.x + (left * scale) as i32, y: corner.y + (top * scale) as i32 };
+        (p.corner, p.focus, p.below) = (false, false, true);
+        (p.menu.take(), p.turn)
+    });
+    WATCHED.store(0, Ordering::SeqCst);
+    finish(menu, None);
+    let _ = app.emit_to("popup", "suggest", serde_json::json!({ "turn": turn, "width": width, "items": items, "at": at }));
 }
 
 /// Demande au panneau de se refermer, avec son animation.
@@ -282,9 +308,9 @@ pub fn close(app: &AppHandle) {
 fn place(app: &AppHandle, width: f64, height: f64) -> Option<Side> {
     let (window, handle) = popup(app)?;
     let scale = app.get_webview_window("main")?.scale_factor().ok()?;
-    let (at, corner, focus) = PANEL.with_borrow(|p| (p.at, p.corner, p.focus));
+    let (at, corner, focus, below) = PANEL.with_borrow(|p| (p.at, p.corner, p.focus, p.below));
     let px = |value: f64| (value * scale).round() as i32;
-    let (width, height, margin) = (px(width.clamp(40.0, 800.0)), px(height.clamp(40.0, 1200.0)), px(MARGIN));
+    let (width, height, margin) = (px(width.clamp(40.0, 4000.0)), px(height.clamp(40.0, 1200.0)), px(MARGIN));
     let mut screen = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     unsafe {
         let _ = GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mut screen);
@@ -293,7 +319,7 @@ fn place(app: &AppHandle, width: f64, height: f64) -> Option<Side> {
     // Le panneau visible commence après la marge ; s'il dépasse de l'écran, il s'ouvre de l'autre côté.
     let side = Side {
         right: corner || at.x + width - 2 * margin > area.right,
-        bottom: !corner && at.y + height - 2 * margin > area.bottom,
+        bottom: !corner && !below && at.y + height - 2 * margin > area.bottom,
     };
     let x = if side.right { at.x - width + margin } else { at.x - margin };
     let y = if side.bottom { at.y - height + margin } else { at.y - margin };
@@ -364,6 +390,10 @@ fn act(app: &AppHandle, action: Action) -> Side {
         Action::Resume { id } => downloads::pause(id, false),
         Action::Cancel { id } => downloads::cancel(id),
         Action::Clear => downloads::clear(app),
+        Action::Choose { index } => {
+            hide(app);
+            let _ = app.emit_to("main", "suggested", index);
+        }
         Action::Refresh => downloads::tell(app),
     }
     Side::default()

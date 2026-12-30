@@ -1,7 +1,9 @@
 mod address;
 mod downloads;
+mod ideas;
 mod panel;
 mod shield;
+mod system;
 #[cfg(windows)]
 mod tabs;
 
@@ -22,6 +24,10 @@ fn focus_ui(window: tauri::WebviewWindow) -> tauri::Result<()> {
 
 pub fn run() {
     tauri::Builder::default()
+        // En premier : si Palabre est déjà ouvert, c'est lui qui reçoit le lien et cette copie s'arrête.
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            tabs::later(app, move |app| tabs::outside(app, args, true));
+        }))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(only_our_pages())
         .setup(|app| {
@@ -30,9 +36,10 @@ pub fn run() {
             downloads::setup(app.handle());
             panel::setup(app.handle(), &main)?;
             shield::start(app.handle());
+            tabs::outside(app.handle(), std::env::args().collect(), false);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![browse, focus_ui, panel::panel])
+        .invoke_handler(tauri::generate_handler![browse, focus_ui, ideas::ideas, panel::panel])
         .on_window_event(|window, event| {
             let app = window.app_handle();
             match (window.label(), event) {

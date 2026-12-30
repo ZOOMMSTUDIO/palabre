@@ -10,7 +10,7 @@ const box = document.querySelector<HTMLElement>("#box")!;
 const ask = <T = void>(name: string, data: object = {}) => invoke<T>("panel", { action: { do: name, ...data } });
 const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
 let turn = 0;
-let showing: "" | "menu" | "downloads" = "";
+let showing: "" | "menu" | "downloads" | "suggest" = "";
 let leaving = 0;
 
 const paths: Record<string, string> = {
@@ -31,6 +31,8 @@ const paths: Record<string, string> = {
   stop: "M7.500 7.500l9 9M16.500 7.500l-9 9",
   broom: "M5 7h14M5 12h9M5 17h5M15.500 15.500l4 4M19.500 15.500l-4 4",
   check: "M6 12.500l4 4 8-9",
+  search: "M16 11a5 5 0 1 1-10 0 5 5 0 0 1 10 0zM14.800 14.800L19 19",
+  star: "M12 4.500l2.300 4.800 5.200.7-3.800 3.600.9 5.200-4.600-2.500-4.600 2.500.9-5.200L4.500 10l5.200-.7z",
   more: "M9.500 6l6 6-6 6",
   none: "",
 };
@@ -65,7 +67,7 @@ async function show() {
   if (mine !== turn) return;
   box.style.setProperty("--from", `${bottom ? "bottom" : "top"} ${right ? "right" : "left"}`);
   await frame();
-  if (mine === turn) box.classList.add("open");
+  if (mine === turn && showing) box.classList.add("open");
 }
 function start(next: number, what: typeof showing) {
   clearTimeout(leaving);
@@ -152,6 +154,40 @@ window.addEventListener("keydown", (event) => {
   const at = items.indexOf(document.activeElement as HTMLElement);
   const next = event.key === "ArrowDown" ? at + 1 : at < 0 ? -1 : at - 1;
   items.at(next % items.length)?.focus();
+});
+
+// Propositions sous la barre d'adresse : les flèches et Entrée sont lues là-bas, ici on ne fait que montrer et cliquer
+type Suggestion = { kind: "tab" | "favorite" | "site" | "idea"; title: string; note: string; icon: string };
+await listen<{ turn: number; width: number; at: number; items: Suggestion[] }>("suggest", ({ payload }) => {
+  const again = showing === "suggest";
+  if (again) turn = payload.turn;
+  else start(payload.turn, "suggest");
+  const list = element("div", "suggest");
+  list.style.width = `${payload.width - 2}px`;
+  payload.items.forEach((item, index) => {
+    const face = element("span", "face");
+    if (item.icon) {
+      const image = element("img", "");
+      image.alt = "";
+      image.src = item.icon;
+      face.append(image);
+    } else face.append(item.kind === "idea" ? icon("search") : ([...item.title][0] ?? "").toUpperCase());
+    const button = element("button", "item", face, element("span", "label", item.title), element("span", "keys", item.note));
+    button.type = "button";
+    button.tabIndex = -1;
+    button.style.setProperty("--n", String(index));
+    button.classList.toggle("chosen", index === payload.at);
+    if (item.kind === "favorite") button.append(icon("star", "mark"));
+    if (item.kind === "tab") button.append(icon("tab", "mark"));
+    button.addEventListener("pointerdown", (event) => {
+      if (event.button === 0) void ask("choose", { index });
+    });
+    list.append(button);
+  });
+  // Déjà ouverte : les lignes changent sans refaire leur entrée
+  list.classList.toggle("still", again);
+  box.replaceChildren(list);
+  void show();
 });
 
 // Téléchargements

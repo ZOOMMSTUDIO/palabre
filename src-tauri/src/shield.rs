@@ -173,13 +173,17 @@ async fn download(client: &reqwest::Client, url: &str) -> Option<String> {
     (text.len() > 1000 && !text.trim_start().starts_with('<')).then_some(text)
 }
 
-async fn refresh(folder: &Path) -> Option<HashMap<&'static str, String>> {
-    // Le même chiffrement que pour les mises à jour de l'appli.
+/// De quoi demander un fichier sur le web, avec le même chiffrement que pour les mises à jour de l'appli.
+pub fn client(limit: Duration) -> Option<reqwest::Client> {
     #[allow(deprecated)]
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
-    let client = reqwest::Client::builder().https_only(true).timeout(Duration::from_secs(60)).build().ok()?;
+    reqwest::Client::builder().https_only(true).timeout(limit).build().ok()
+}
+
+async fn refresh(folder: &Path) -> Option<HashMap<&'static str, String>> {
+    let client = client(Duration::from_secs(60))?;
     let jobs: Vec<_> = LISTS
         .iter()
         .map(|&(name, url)| {

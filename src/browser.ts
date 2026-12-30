@@ -2,6 +2,7 @@
 // Les pages elles-mêmes sont gérées par l'appli (src-tauri/src/tabs.rs), et posées par-dessus « #view-page ».
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { suggestions, type Sources } from "./suggest";
 
 type Tab = { id: number; url: string; title: string; icon: string; loading: boolean; back: boolean; forward: boolean; blocked: number };
 type State = { tabs: Tab[]; active: number; full: boolean };
@@ -42,6 +43,68 @@ function go(text: string) {
   settings = false;
   void browse("go", { text, engine: engine.value });
 }
+
+/** Un interrupteur à deux choix, gardé d'un lancement à l'autre. */
+function choice(id: string, key: string, first: boolean, changed: (on: boolean) => void) {
+  const on = (localStorage.getItem(key) ?? (first ? "on" : "off")) === "on";
+  for (const input of document.querySelectorAll<HTMLInputElement>(`#${id} input`)) {
+    input.checked = (input.value === "on") === on;
+    input.addEventListener("change", () => {
+      localStorage.setItem(key, input.value);
+      changed(input.value === "on");
+    });
+  }
+  changed(on);
+}
+
+// Idées de recherche : ce qui est tapé part chez le moteur, donc seulement si la personne le veut
+let ideasOn = false;
+choice("ideas-choice", "ideas", false, (on) => (ideasOn = on));
+function showIdeas() {
+  const name = engine.selectedOptions[0].text;
+  $("#ideas-note").textContent =
+    engine.value === "qwant"
+      ? "Qwant ne les propose pas ici."
+      : `Si c'est activé, ce que tu tapes est envoyé à ${name} au fur et à mesure. Les adresses restent sur ton PC.`;
+}
+showIdeas();
+engine.addEventListener("change", showIdeas);
+
+// Mots de passe : gardés et remplis par le moteur web, sur ce PC
+choice("passwords-choice", "passwords", true, (on) => void browse("passwords", { on }));
+const forget = $("#forget");
+let sure = 0;
+forget.addEventListener("click", () => {
+  if (!sure) {
+    forget.textContent = "Tout effacer, vraiment ?";
+    forget.classList.add("danger");
+    sure = window.setTimeout(calm, 4000);
+    return;
+  }
+  calm();
+  void browse("forgetPasswords");
+});
+function calm() {
+  clearTimeout(sure);
+  sure = 0;
+  forget.textContent = "Effacer les mots de passe";
+  forget.classList.remove("danger");
+}
+void listen<boolean>("forgotten", ({ payload }) => {
+  $("#passwords-note").textContent = payload ? "Tous les mots de passe gardés par Palabre sont effacés." : "Impossible de les effacer. Réessaie.";
+});
+
+// Navigateur par défaut : c'est Windows qui demande, et la personne qui choisit
+$("#default").addEventListener("click", () => browse("default", { ask: true }));
+void listen<boolean>("default", ({ payload }) => {
+  $("#default-note").textContent = payload
+    ? "C'est fait : les liens de tes autres applis s'ouvrent dans Palabre."
+    : "Windows va s'ouvrir : choisis Palabre pour HTTP et HTTPS, ou « Définir par défaut ».";
+  $("#default").hidden = payload;
+});
+window.addEventListener("focus", () => settings && void browse("default", { ask: false }));
+// Un lien cliqué dans une autre appli
+void listen("outside", () => (settings = false));
 
 // Quelle page montrer, et où poser le site
 let shownView = "";
@@ -297,6 +360,20 @@ address.addEventListener("submit", (event) => {
   addressBox.blur();
   go(text);
 });
+// Avant les autres touches de la barre : Échap ferme d'abord les propositions
+const sources: Sources = {
+  tabs: () => state.tabs.filter(({ id, url }) => url && id !== state.active),
+  favorites: () => favorites,
+  ideas: () => (ideasOn && engine.value !== "qwant" ? engine.value : ""),
+  choose(choice) {
+    searchBox.value = "";
+    settings = false;
+    if (choice.kind === "tab") void browse("show", { id: choice.id });
+    else go(choice.kind === "idea" ? choice.title : choice.url);
+  },
+};
+suggestions(addressBox, address, sources);
+suggestions(searchBox, $("#search"), sources);
 addressBox.addEventListener("focus", () => setTimeout(() => addressBox.select()));
 addressBox.addEventListener("blur", showBar);
 addressBox.addEventListener("keydown", (event) => {
@@ -321,6 +398,7 @@ $("[data-view=home]").addEventListener("click", () => (current()?.url && setting
 $("[data-view=settings]").addEventListener("click", () => openSettings(true));
 function openSettings(next: boolean) {
   settings = next;
+  if (next) void browse("default", { ask: false });
   showView();
 }
 function newTab() {
@@ -332,6 +410,61 @@ function home() {
   if (current()?.url) void browse("home");
   else showView();
 }
+
+// Recherche dans la page : la loupe se déroule en champ
+const finder = $<HTMLFormElement>("#find");
+const findBox = finder.elements.namedItem("text") as HTMLInputElement;
+let findTab = 0;
+let findTimer = 0;
+function openFind() {
+  if (!current()?.url || settings) return;
+  if (!findTab) {
+    findTab = state.active;
+    finder.classList.add("open");
+    $("#find-open").setAttribute("aria-expanded", "true");
+    startFind();
+  }
+  void typeIn(findBox);
+}
+function closeFind(back = true) {
+  if (!findTab) return;
+  clearTimeout(findTimer);
+  findTab = 0;
+  finder.classList.remove("open", "none");
+  $("#find-open").setAttribute("aria-expanded", "false");
+  $("#found").textContent = "";
+  findBox.blur();
+  void browse("findStop");
+  // Le clavier revient à la page
+  if (back) void browse("show", { id: state.active });
+}
+function startFind() {
+  clearTimeout(findTimer);
+  finder.classList.remove("none");
+  if (findBox.value) void browse("find", { text: findBox.value });
+  else {
+    $("#found").textContent = "";
+    void browse("findStop");
+  }
+}
+const findNext = (back: boolean) => (findTab ? void (findBox.value && browse("findNext", { back })) : openFind());
+$("#find-open").addEventListener("click", () => (findTab ? closeFind() : openFind()));
+$("#find-back").addEventListener("click", () => findNext(true));
+$("#find-next").addEventListener("click", () => findNext(false));
+findBox.addEventListener("input", () => {
+  clearTimeout(findTimer);
+  findTimer = window.setTimeout(startFind, 150);
+});
+finder.addEventListener("submit", (event) => event.preventDefault());
+findBox.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") findNext(event.shiftKey);
+  else if (event.key === "Escape") closeFind();
+});
+void listen<{ at: number; count: number }>("found", ({ payload: { at, count } }) => {
+  if (!findTab || !findBox.value) return;
+  finder.classList.toggle("none", count < 1);
+  $("#found").textContent = count > 0 ? `${Math.max(at, 1)}/${count}` : "0";
+});
 
 // Favoris
 const favorites = load<Site[]>("favorites", []);
@@ -508,13 +641,15 @@ function shortcut(key: string, shift: boolean) {
   else if (key === "l") void typeIn(current()?.url && !settings ? addressBox : searchBox);
   else if (key === "d") toggleFavorite();
   else if (key === "j") openDownloads(true);
+  else if (key === "f") openFind();
+  else if (key === "g" || key === "F3") findNext(shift);
   else if (key === "F11") $("#bar-fullscreen").click();
   else if (key === "Tab") void browse("show", { id: tabs[(at + (shift ? tabs.length - 1 : 1)) % tabs.length].id });
   else if (/^[1-9]$/.test(key)) {
     const tab = key === "9" ? tabs.at(-1) : tabs[Number(key) - 1];
     if (tab) void browse("show", { id: tab.id });
   } else return false;
-  if (!["l", "d", "j", "F11"].includes(key)) settings = false;
+  if (!["l", "d", "j", "f", "g", "F3", "F11"].includes(key)) settings = false;
   return true;
 }
 window.addEventListener("keydown", (event) => {
@@ -523,7 +658,7 @@ window.addEventListener("keydown", (event) => {
   if (again) {
     event.preventDefault();
     if (current()?.url) void reload();
-  } else if (event.key === "F11" || (event.ctrlKey && !event.altKey)) {
+  } else if (event.key === "F11" || event.key === "F3" || (event.ctrlKey && !event.altKey)) {
     const key = event.code.startsWith("Digit") ? event.code.slice(5) : event.key.length === 1 ? event.key.toLowerCase() : event.key;
     if (shortcut(key, event.shiftKey)) event.preventDefault();
   } else if (event.key === "Escape" && settings) openSettings(false);
@@ -542,6 +677,7 @@ function keepSession() {
 let ready = false;
 await listen<State>("tabs", ({ payload }) => {
   state = payload;
+  if (findTab && (findTab !== state.active || !current()?.url)) closeFind(false);
   showTabs();
   showView();
   showBar();

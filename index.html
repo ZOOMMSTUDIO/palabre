@@ -58,6 +58,21 @@
           <svg viewBox="0 0 24 24"><path d="M12 4.500l2.300 4.800 5.200.7-3.800 3.600.9 5.200-4.600-2.500-4.600 2.500.9-5.200L4.500 10l5.200-.7z" /></svg>
         </button>
       </form>
+      <form id="find" class="find">
+        <button id="find-open" class="round" type="button" aria-label="Rechercher dans la page" aria-expanded="false" title="Rechercher dans la page (Ctrl+F)">
+          <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="5.500" /><path d="M15.200 15.200L19 19" /></svg>
+        </button>
+        <div class="find-inside">
+          <input name="text" type="text" aria-label="Rechercher dans la page" placeholder="Dans la page" autocomplete="off" spellcheck="false" />
+          <span id="found" class="found" role="status"></span>
+          <button id="find-back" class="round" type="button" aria-label="Précédent" title="Précédent (Maj+Entrée)">
+            <svg viewBox="0 0 24 24"><path d="M6.500 14.500l5.500-5.500 5.500 5.500" /></svg>
+          </button>
+          <button id="find-next" class="round" type="button" aria-label="Suivant" title="Suivant (Entrée)">
+            <svg viewBox="0 0 24 24"><path d="M6.500 9.500L12 15l5.500-5.500" /></svg>
+          </button>
+        </div>
+      </form>
       <button id="bar-update" class="soft" type="button" hidden>Mise à jour</button>
       <button id="go-home" class="round" type="button" aria-label="Accueil" title="Accueil">
         <svg viewBox="0 0 24 24"><path d="M4.500 11L12 4.500 19.500 11v7.500a1.500 1.500 0 0 1-1.500 1.500H6a1.500 1.500 0 0 1-1.500-1.500zM10 20v-5.500h4V20" /></svg>
@@ -97,6 +112,28 @@
               <option value="google">Google</option>
             </select>
           </label>
+          <h2 class="under">Idées de recherche</h2>
+          <div class="choices" id="ideas-choice" role="radiogroup" aria-label="Idées de recherche">
+            <span class="knob"></span>
+            <label><input type="radio" name="ideas" value="on" /><span>Activées</span></label>
+            <label><input type="radio" name="ideas" value="off" checked /><span>Désactivées</span></label>
+          </div>
+          <p id="ideas-note" class="note last"></p>
+        </div>
+        <div class="card">
+          <h1>Navigateur par défaut</h1>
+          <p id="default-note" class="note first"></p>
+          <button id="default" class="main" type="button">Choisir Palabre</button>
+        </div>
+        <div class="card">
+          <h1>Mots de passe</h1>
+          <div class="choices" id="passwords-choice" role="radiogroup" aria-label="Proposer de garder les mots de passe">
+            <span class="knob"></span>
+            <label><input type="radio" name="passwords" value="on" checked /><span>Proposer</span></label>
+            <label><input type="radio" name="passwords" value="off" /><span>Ne rien garder</span></label>
+          </div>
+          <p id="passwords-note" class="note">Palabre demande avant d'en garder un, puis le remplit tout seul. Ils restent sur ce PC.</p>
+          <button id="forget" class="soft" type="button">Effacer les mots de passe</button>
         </div>
         <div class="card">
           <h1>Bloqueur de pubs</h1>

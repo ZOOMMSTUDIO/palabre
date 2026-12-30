@@ -10,15 +10,16 @@ fn search(engine: &str) -> &'static str {
     }
 }
 
+/// Seulement le web : ni fichier du PC, ni « javascript: ».
+pub fn web(text: &str) -> Option<Url> {
+    Url::parse(text).ok().filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+}
+
 pub fn resolve(text: &str, engine: &str) -> Option<String> {
     let text = text.trim();
     if text.is_empty() {
         return None;
     }
-    // Seulement le web : ni fichier du PC, ni « javascript: ».
-    let web = |text: &str| {
-        Url::parse(text).ok().filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
-    };
     let lower = text.to_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
         if let Some(url) = web(text) {

@@ -3,7 +3,7 @@
 //!
 //! Tout se passe sur le fil principal. Un appel au moteur web peut déclencher aussitôt un événement :
 //! on ne garde donc jamais `BROWSER` emprunté pendant un de ces appels.
-use crate::{address, downloads, panel, shield};
+use crate::{address, downloads, panel, shield, system};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -79,6 +79,11 @@ struct Browser {
     full: bool,
     closed: Vec<String>,
     told: Option<Instant>,
+    /// Les liens cliqués ailleurs dans Windows avant que l'interface soit prête. Vide ensuite.
+    waiting: Option<Vec<String>>,
+    ready: bool,
+    /// Le moteur propose de garder les mots de passe.
+    passwords: bool,
     /// Onglets fermés dont un téléchargement continue : gardés, cachés et muets, jusqu'à sa fin.
     parked: Vec<(u64, ICoreWebView2Controller)>,
 }
@@ -116,6 +121,16 @@ pub enum Action {
     Layout { layout: Layout },
     /// Les onglets de la dernière fois : ils ne se chargent que si on clique dessus.
     Restore { tabs: Vec<Saved> },
+    /// Les propositions sous la barre d'adresse. Aucune : on les cache.
+    Suggest { left: f64, top: f64, width: f64, items: serde_json::Value, at: i32 },
+    /// Cherche un texte dans la page.
+    Find { text: String },
+    FindNext { back: bool },
+    FindStop,
+    Passwords { on: bool },
+    ForgetPasswords,
+    /// Est-on le navigateur par défaut ? `ask` ouvre le choix de Windows.
+    Default { ask: bool },
     /// Le bouclier : allumé ou non, et les sites où il est coupé.
     Shield { on: bool, allowed: Vec<String> },
     State,
@@ -166,6 +181,7 @@ fn tell(app: &AppHandle) {
 
 pub fn act(app: &AppHandle, action: Action) {
     let active = with(|b| b.active);
+    let restored = matches!(action, Action::Restore { .. });
     let page = || view(active).and_then(|view| unsafe { view.CoreWebView2() }.ok());
     match action {
         Action::New => {
@@ -229,6 +245,54 @@ pub fn act(app: &AppHandle, action: Action) {
                 }
             }
         }),
+        Action::Suggest { left, top, width, items, at } => {
+            panel::suggest(app, left, top, width, items, at);
+            return;
+        }
+        Action::Find { text } => {
+            if let Some(page) = page()
+                && let Err(error) = find(app, &page, &text)
+            {
+                eprintln!("recherche : {error}");
+            }
+            return;
+        }
+        Action::FindNext { back } => {
+            if let Some(find) = page().and_then(|page| finder(&page)) {
+                let _ = unsafe { if back { find.FindPrevious() } else { find.FindNext() } };
+            }
+            return;
+        }
+        Action::FindStop => {
+            if let Some(find) = page().and_then(|page| finder(&page)) {
+                let _ = unsafe { find.Stop() };
+            }
+            return;
+        }
+        Action::Passwords { on } => {
+            with(|b| b.passwords = on);
+            let views: Vec<_> = with(|b| b.tabs.iter().filter_map(|tab| tab.view.clone()).collect());
+            for view in views {
+                if let Ok(page) = unsafe { view.CoreWebView2() } {
+                    let _ = keep_passwords(&page, on);
+                }
+            }
+            return;
+        }
+        Action::ForgetPasswords => {
+            if let Err(error) = forget_passwords(app) {
+                eprintln!("mots de passe : {error}");
+                let _ = app.emit_to("main", "forgotten", false);
+            }
+            return;
+        }
+        Action::Default { ask } => {
+            if ask {
+                system::ask(app);
+            }
+            system::tell(app);
+            return;
+        }
         Action::Shield { on, allowed } => {
             shield::set(on, allowed);
             let ids: Vec<_> = with(|b| b.tabs.iter().map(|tab| tab.id).collect());
@@ -243,6 +307,100 @@ pub fn act(app: &AppHandle, action: Action) {
         }
     }
     tell(app);
+    if restored && !with(|b| std::mem::replace(&mut b.ready, true)) {
+        for url in with(|b| b.waiting.take()).unwrap_or_default() {
+            open(app, url);
+        }
+    }
+}
+
+/// Les liens donnés au lancement, par exemple quand on clique sur un lien dans une autre appli.
+pub fn outside(app: &AppHandle, args: Vec<String>, front: bool) {
+    for url in args.iter().skip(1).filter_map(|arg| address::web(arg)) {
+        if with(|b| b.ready) {
+            open(app, url.into());
+        } else {
+            with(|b| b.waiting.get_or_insert_default().push(url.into()));
+        }
+    }
+    if front && let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+        focus();
+    }
+}
+/// Dans l'onglet ouvert s'il est vide, sinon dans un nouveau.
+fn open(app: &AppHandle, url: String) {
+    let _ = app.emit_to("main", "outside", ());
+    full(app, false);
+    let (active, empty) = with(|b| (b.active, b.tabs.iter().any(|tab| tab.id == b.active && tab.url.is_empty())));
+    if empty {
+        go(app, active, &url);
+        tell(app);
+    } else {
+        let id = with(|b| add(b, url));
+        show(app, id);
+    }
+}
+
+fn finder(page: &ICoreWebView2) -> Option<ICoreWebView2Find> {
+    unsafe { page.cast::<ICoreWebView2_28>().ok()?.Find() }.ok()
+}
+fn find(app: &AppHandle, page: &ICoreWebView2, text: &str) -> Result<()> {
+    let finder = finder(page).ok_or(E_POINTER)?;
+    let engine: ICoreWebView2Environment15 = with(|b| b.engine.clone()).ok_or(E_POINTER)?.cast()?;
+    let me = app.clone();
+    let found = finder.clone();
+    unsafe {
+        let options = engine.CreateFindOptions()?;
+        options.SetFindTerm(&HSTRING::from(text))?;
+        options.SetSuppressDefaultFindDialog(true)?;
+        options.SetShouldHighlightAllMatches(true)?;
+        finder.Start(&options, &FindStartCompletedHandler::create(Box::new(move |_| {
+            tell_found(&me, &found);
+            Ok(())
+        })))
+    }
+}
+fn tell_found(app: &AppHandle, find: &ICoreWebView2Find) {
+    let (mut at, mut count) = (0, 0);
+    unsafe {
+        let _ = find.ActiveMatchIndex(&mut at);
+        let _ = find.MatchCount(&mut count);
+    }
+    let _ = app.emit_to("main", "found", serde_json::json!({ "at": at, "count": count }));
+}
+
+fn keep_passwords(page: &ICoreWebView2, on: bool) -> Result<()> {
+    unsafe { page.Settings()?.cast::<ICoreWebView2Settings4>()?.SetIsPasswordAutosaveEnabled(on) }
+}
+/// Les mots de passe sont rangés avec les données des sites. Si aucun site n'est ouvert, on ouvre une page vide cachée.
+fn forget_passwords(app: &AppHandle) -> Result<()> {
+    fn clear(app: AppHandle, view: ICoreWebView2Controller, close: bool) -> Result<()> {
+        unsafe {
+            let profile = view.CoreWebView2()?.cast::<ICoreWebView2_13>()?.Profile()?.cast::<ICoreWebView2Profile2>()?;
+            let done = ClearBrowsingDataCompletedHandler::create(Box::new(move |result| {
+                let _ = app.emit_to("main", "forgotten", result.is_ok());
+                if close {
+                    let _ = view.Close();
+                }
+                Ok(())
+            }));
+            profile.ClearBrowsingData(COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE, &done)
+        }
+    }
+    if let Some(view) = with(|b| b.tabs.iter().find_map(|tab| tab.view.clone())) {
+        return clear(app.clone(), view, false);
+    }
+    let window = app.get_webview_window("main").ok_or(E_POINTER)?;
+    let me = app.clone();
+    let done = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |result, view| {
+        result?;
+        let view = view.ok_or(E_POINTER)?;
+        unsafe { view.SetIsVisible(false)? };
+        clear(me, view, true)
+    }));
+    new_view(HWND(window.hwnd().map_err(|_| E_POINTER)?.0), &done)
 }
 
 /// Place le script anti-pubs de YouTube dans l'onglet, ou l'enlève si le bouclier y est coupé.
@@ -453,7 +611,6 @@ fn create(app: &AppHandle, id: u64, asked: Option<Asked>) {
 fn try_create(app: &AppHandle, id: u64, asked: Option<Asked>) -> Result<()> {
     let window = app.get_webview_window("main").ok_or(E_POINTER)?;
     let hwnd = HWND(window.hwnd().map_err(|_| E_POINTER)?.0);
-    let engine: ICoreWebView2Environment10 = with(|b| b.engine.clone()).ok_or(E_POINTER)?.cast()?;
     let app = app.clone();
     let done = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |result, view| {
         let ready = result.and_then(|()| view.ok_or_else(|| E_POINTER.into())).and_then(|view| {
@@ -488,11 +645,15 @@ fn try_create(app: &AppHandle, id: u64, asked: Option<Asked>) -> Result<()> {
         tell(&app);
         Ok(())
     }));
+    new_view(hwnd, &done)
+}
+fn new_view(hwnd: HWND, done: &ICoreWebView2CreateCoreWebView2ControllerCompletedHandler) -> Result<()> {
+    let engine: ICoreWebView2Environment10 = with(|b| b.engine.clone()).ok_or(E_POINTER)?.cast()?;
     unsafe {
         let options = engine.CreateCoreWebView2ControllerOptions()?;
         // Cookies et données des sites à part de ceux de l'appli.
         options.SetProfileName(&HSTRING::from("web"))?;
-        engine.CreateCoreWebView2ControllerWithOptions(hwnd, &options, &done)
+        engine.CreateCoreWebView2ControllerWithOptions(hwnd, &options, done)
     }
 }
 
@@ -508,6 +669,23 @@ fn prepare(app: &AppHandle, id: u64, view: &ICoreWebView2Controller, page: &ICor
         // Les pages ne peuvent pas parler à l'appli.
         settings.SetIsWebMessageEnabled(false)?;
         settings.SetAreHostObjectsAllowed(false)?;
+        keep_passwords(page, with(|b| b.passwords))?;
+        if let Some(find) = finder(page) {
+            let me = app.clone();
+            find.add_MatchCountChanged(&FindMatchCountChangedEventHandler::create(Box::new(move |find, _| {
+                if let Some(find) = find && with(|b| b.active == id) {
+                    tell_found(&me, &find);
+                }
+                Ok(())
+            })), &mut token)?;
+            let me = app.clone();
+            find.add_ActiveMatchIndexChanged(&FindActiveMatchIndexChangedEventHandler::create(Box::new(move |find, _| {
+                if let Some(find) = find && with(|b| b.active == id) {
+                    tell_found(&me, &find);
+                }
+                Ok(())
+            })), &mut token)?;
+        }
         let profile = page.cast::<ICoreWebView2_13>()?.Profile()?;
         profile.SetPreferredColorScheme(COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK)?;
 
@@ -770,8 +948,9 @@ fn prepare(app: &AppHandle, id: u64, view: &ICoreWebView2Controller, page: &ICor
                 let (ctrl, shift) = (held(VK_CONTROL.0), held(VK_SHIFT.0));
                 let name = match (ctrl, key) {
                     (false, 0x7A) => "F11".into(),
+                    (false, 0x72) => "F3".into(),
                     (true, 0x09) => "Tab".into(),
-                    (true, 0x31..=0x39 | 0x44 | 0x4A | 0x4C | 0x54 | 0x57) => {
+                    (true, 0x31..=0x39 | 0x44 | 0x46 | 0x47 | 0x4A | 0x4C | 0x54 | 0x57) => {
                         char::from(key as u8).to_ascii_lowercase().to_string()
                     }
                     _ => return Ok(()),
