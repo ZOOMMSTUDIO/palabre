@@ -19,12 +19,13 @@ const plain = (text: string) => text.toLowerCase().normalize("NFD").replace(/\p{
 const short = (url: string) => url.replace(/^https?:\/\/(www\.)?/, "").replace(/\/$/, "");
 
 /** 0 : rien à voir. Plus c'est haut, plus ça ressemble. */
-function score(text: string, { title, url }: { title: string; url: string }) {
+function score(text: string, { title, url }: { title: string; url: string }, known: boolean) {
   const name = plain(title);
   const address = plain(short(url));
   if (address.startsWith(text) || name.startsWith(text)) return 3;
   if (name.split(/[\s\-–|·:.,'’()/]+/).some((word) => word.startsWith(text))) return 2;
-  return text.length > 2 && (name.includes(text) || address.includes(text)) ? 1 : 0;
+  // Au milieu d'un mot, c'est utile pour ce qu'on a choisi, mais ça mélange tout avec les sites connus
+  return !known && text.length > 2 && (name.includes(text) || address.includes(text)) ? 1 : 0;
 }
 
 export function matches(typed: string, sources: Pick<Sources, "tabs" | "favorites">): Suggestion[] {
@@ -37,7 +38,7 @@ export function matches(typed: string, sources: Pick<Sources, "tabs" | "favorite
   ];
   const seen = new Set<string>();
   return all
-    .map((one) => ({ one, points: score(text, one) }))
+    .map((one) => ({ one, points: score(text, one, one.kind === "site") }))
     .filter(({ points }) => points > 0)
     .sort((a, b) => b.points - a.points)
     .map(({ one }) => one)

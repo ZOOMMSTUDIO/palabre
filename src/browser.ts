@@ -99,7 +99,7 @@ $("#default").addEventListener("click", () => browse("default", { ask: true }));
 void listen<boolean>("default", ({ payload }) => {
   $("#default-note").textContent = payload
     ? "C'est fait : les liens de tes autres applis s'ouvrent dans Palabre."
-    : "Windows va s'ouvrir : choisis Palabre pour HTTP et HTTPS, ou « Définir par défaut ».";
+    : "Windows va s'ouvrir : clique sur « Définir par défaut », en haut de la page.";
   $("#default").hidden = payload;
 });
 window.addEventListener("focus", () => settings && void browse("default", { ask: false }));
