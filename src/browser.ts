@@ -4,15 +4,15 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { suggestions, type Sources } from "./suggest";
 
-type Tab = { id: number; url: string; title: string; icon: string; loading: boolean; back: boolean; forward: boolean; blocked: number };
-type State = { tabs: Tab[]; active: number; full: boolean };
+type Tab = { id: number; url: string; title: string; icon: string; loading: boolean; private: boolean; sound: "" | "on" | "off"; back: boolean; forward: boolean; blocked: number };
+type State = { tabs: Tab[]; active: number; full: boolean; mini: number | null };
 type Site = { url: string; title: string; icon: string };
 
 const $ = <T extends HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
 const browse = (name: string, data: object = {}) =>
   invoke("browse", { action: { do: name, ...data } }).catch((error) => console.error(name, error));
 
-let state: State = { tabs: [], active: 0, full: false };
+let state: State = { tabs: [], active: 0, full: false, mini: null };
 let settings = false;
 const current = () => state.tabs.find((tab) => tab.id === state.active);
 
@@ -128,6 +128,10 @@ function showView() {
     if (view === "home" && before) typeIn(searchBox);
   }
   $("#bar").hidden = !tab?.url;
+  // La vidéo est dans le mini-lecteur : ici, on dit où elle est
+  $("#away").hidden = !tab || state.mini !== tab.id;
+  document.documentElement.classList.toggle("private", !!tab?.private);
+  $("#private-note").hidden = !tab?.private;
   $("#open-settings").setAttribute("aria-pressed", String(settings));
   place();
 }
@@ -151,7 +155,7 @@ async function typeIn(input: HTMLInputElement) {
 const strip = $("#tabs");
 const drawn = new Map<number, HTMLElement>();
 function label(tab: Tab) {
-  return tab.url ? tab.title || tab.url : "Nouvel onglet";
+  return tab.url ? tab.title || tab.url : tab.private ? "Onglet privé" : "Nouvel onglet";
 }
 function makeTab(id: number) {
   const box = document.createElement("div");
@@ -170,7 +174,16 @@ function makeTab(id: number) {
     event.stopPropagation();
     void browse("close", { id });
   });
-  box.append(icon, title, close);
+  // Le son : un clic met la vidéo en pause, un autre la relance
+  const sound = document.createElement("button");
+  sound.type = "button";
+  sound.className = "sound";
+  sound.innerHTML = '<svg viewBox="0 0 16 16"><path d="M2.500 6.200v3.600h2.300L8 12.500v-9L4.800 6.200z" /><path class="wave" d="M10.200 5.800a3 3 0 0 1 0 4.400M12 4a5.500 5.500 0 0 1 0 8" /><path class="cross" d="M10.300 6.200l3.600 3.600M13.900 6.200l-3.600 3.600" /></svg>';
+  sound.addEventListener("click", (event) => {
+    event.stopPropagation();
+    void browse("sound", { id });
+  });
+  box.append(icon, title, sound, close);
   const open = () => {
     settings = false;
     void browse("show", { id });
@@ -191,7 +204,7 @@ function makeTab(id: number) {
 let dragged = false;
 function grab(down: PointerEvent, id: number, box: HTMLElement) {
   dragged = false;
-  if (down.button !== 0 || (down.target as Element).closest(".close-tab")) return;
+  if (down.button !== 0 || (down.target as Element).closest(".close-tab, .sound")) return;
   const boxes = state.tabs.map((tab) => drawn.get(tab.id)!);
   const places = boxes.map((one) => ({ left: one.offsetLeft - boxes[0].offsetLeft, width: one.offsetWidth }));
   const from = boxes.indexOf(box);
@@ -242,6 +255,23 @@ function grab(down: PointerEvent, id: number, box: HTMLElement) {
   window.addEventListener("pointercancel", drop);
 }
 
+/** Entre deux vidéos le son s'arrête un instant : le bouton attend un peu avant de partir. */
+const quiet = new Map<number, number>();
+function showSound(box: HTMLElement, { id, sound }: Tab) {
+  const button = box.querySelector<HTMLElement>(".sound")!;
+  if (sound) {
+    clearTimeout(quiet.get(id));
+    quiet.delete(id);
+    box.dataset.sound = sound;
+    button.title = sound === "on" ? "Mettre en pause" : "Reprendre";
+    button.setAttribute("aria-label", `${button.title} : ${box.title}`);
+  } else if (box.dataset.sound && !quiet.has(id)) {
+    quiet.set(id, window.setTimeout(() => {
+      quiet.delete(id);
+      delete box.dataset.sound;
+    }, 1500));
+  }
+}
 /** L'icône du site, ou sa première lettre. */
 function paint(place: HTMLElement, { icon, title, url }: Site) {
   if (place.dataset.icon === icon && (icon || place.dataset.title === title)) return;
@@ -272,6 +302,8 @@ function showTabs() {
     box.querySelector(".title")!.textContent = text;
     box.querySelector(".close-tab")!.setAttribute("aria-label", `Fermer ${text}`);
     box.classList.toggle("loading", tab.loading);
+    box.classList.toggle("private", tab.private);
+    showSound(box, tab);
     const active = tab.id === state.active;
     if (active && box.getAttribute("aria-selected") !== "true") requestAnimationFrame(() => box.scrollIntoView({ block: "nearest", inline: "nearest" }));
     box.setAttribute("aria-selected", String(active));
@@ -282,7 +314,8 @@ function showTabs() {
 // Bouclier : allumé partout, sauf sur les sites où on l'a coupé
 let shieldOn = localStorage.getItem("shield") !== "off";
 const allowed = new Set(load<string[]>("shield-allowed", []));
-const sendShield = () => browse("shield", { on: shieldOn, allowed: [...allowed] });
+let cookiesOn = true;
+const sendShield = () => browse("shield", { on: shieldOn, cookies: cookiesOn, allowed: [...allowed] });
 for (const choice of document.querySelectorAll<HTMLInputElement>("#shield-choice input")) {
   choice.checked = (choice.value === "on") === shieldOn;
   choice.addEventListener("change", () => {
@@ -292,10 +325,14 @@ for (const choice of document.querySelectorAll<HTMLInputElement>("#shield-choice
     showBar();
   });
 }
+choice("cookies-choice", "cookies", true, (on) => {
+  cookiesOn = on;
+  void sendShield();
+});
 $("#shield").addEventListener("click", async () => {
   const tab = current();
   if (!tab?.url) return;
-  if (!shieldOn) return openSettings(true);
+  if (!shieldOn && !cookiesOn) return openSettings(true);
   const name = site(tab.url);
   if (!allowed.delete(name)) allowed.add(name);
   localStorage.setItem("shield-allowed", JSON.stringify([...allowed]));
@@ -303,10 +340,10 @@ $("#shield").addEventListener("click", async () => {
   await browse("reload");
 });
 function showShield(tab: Tab) {
-  const on = shieldOn && !allowed.has(site(tab.url));
+  const on = (shieldOn || cookiesOn) && !allowed.has(site(tab.url));
   const button = $("#shield");
   button.setAttribute("aria-pressed", String(on));
-  button.title = !shieldOn
+  button.title = !shieldOn && !cookiesOn
     ? "Le bloqueur est désactivé : ouvrir les paramètres"
     : on
       ? `${tab.blocked} pubs et pisteurs bloqués. Cliquer pour couper le bloqueur sur ce site`
@@ -328,6 +365,11 @@ function site(url: string) {
 function showBar() {
   const tab = current();
   if (!tab?.url) return;
+  const mini = $("#mini");
+  const out = state.mini === tab.id;
+  mini.hidden = !out && drawn.get(tab.id)?.dataset.sound === undefined;
+  mini.setAttribute("aria-pressed", String(out));
+  mini.title = out ? "Ramener la vidéo ici" : "Mettre la vidéo dans le mini-lecteur";
   $<HTMLButtonElement>("#back").disabled = !tab.back;
   $<HTMLButtonElement>("#forward").disabled = !tab.forward;
   const reload = $("#reload");
@@ -364,7 +406,7 @@ address.addEventListener("submit", (event) => {
 const sources: Sources = {
   tabs: () => state.tabs.filter(({ id, url }) => url && id !== state.active),
   favorites: () => favorites,
-  ideas: () => (ideasOn && engine.value !== "qwant" ? engine.value : ""),
+  ideas: () => (ideasOn && engine.value !== "qwant" && !current()?.private ? engine.value : ""),
   choose(choice) {
     searchBox.value = "";
     settings = false;
@@ -390,7 +432,15 @@ $("#back").addEventListener("click", () => browse("back"));
 $("#forward").addEventListener("click", () => browse("forward"));
 const reload = () => browse(current()?.loading ? "stop" : "reload");
 $("#reload").addEventListener("click", reload);
-$("#new-tab").addEventListener("click", newTab);
+$("#new-tab").addEventListener("click", () => newTab());
+$("#new-private").addEventListener("click", () => newTab(true));
+$("#mini").addEventListener("click", () => browse("mini"));
+$("#bring-back").addEventListener("click", () => browse("show", { id: state.active }));
+void listen("noVideo", () => {
+  const button = $("#mini");
+  button.title = "Pas de vidéo à sortir sur cette page";
+  button.animate([{ transform: "none" }, { transform: "translateX(-4px)" }, { transform: "translateX(4px)" }, { transform: "translateX(-2px)" }, { transform: "none" }], 320);
+});
 $("#go-home").addEventListener("click", home);
 $("#open-settings").addEventListener("click", () => openSettings(!settings));
 $("#bar-update").addEventListener("click", () => openSettings(true));
@@ -401,9 +451,9 @@ function openSettings(next: boolean) {
   if (next) void browse("default", { ask: false });
   showView();
 }
-function newTab() {
+function newTab(hidden = false) {
   settings = false;
-  void browse("new");
+  void browse("new", { private: hidden });
 }
 function home() {
   settings = false;
@@ -637,6 +687,7 @@ function shortcut(key: string, shift: boolean) {
   const { tabs, active } = state;
   const at = tabs.findIndex((tab) => tab.id === active);
   if (key === "t") shift ? void browse("reopen") : newTab();
+  else if (key === "n" && shift) newTab(true);
   else if (key === "w") void browse("close", { id: active });
   else if (key === "l") void typeIn(current()?.url && !settings ? addressBox : searchBox);
   else if (key === "d") toggleFavorite();
@@ -669,7 +720,7 @@ let saving = 0;
 function keepSession() {
   clearTimeout(saving);
   saving = window.setTimeout(() => {
-    const open = state.tabs.filter(({ url }) => /^https?:/.test(url));
+    const open = state.tabs.filter(({ url, private: hidden }) => !hidden && /^https?:/.test(url));
     localStorage.setItem("session", JSON.stringify(open.map(({ url, title, icon }) => ({ url, title, icon: smallIcon(icon) }))));
   }, 400);
 }

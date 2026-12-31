@@ -3,7 +3,7 @@
 //!
 //! Tout se passe sur le fil principal. Un appel au moteur web peut déclencher aussitôt un événement :
 //! on ne garde donc jamais `BROWSER` emprunté pendant un de ces appels.
-use crate::{address, downloads, panel, shield, system};
+use crate::{address, downloads, mini, panel, shield, system};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -25,11 +25,31 @@ use windows_core::{BOOL, HSTRING, Interface, PWSTR, Result, w};
 
 /// Un onglet caché depuis ce temps, et silencieux, est mis en pause.
 const PAUSE_AFTER: Duration = Duration::from_secs(5 * 60);
+/// Ce qui laisse une vidéo continuer quand son onglet est caché.
+const BACKGROUND: &str = include_str!("background.js");
 const MAX_ICON: usize = 64 * 1024;
+
+/// Le bouton son d'un onglet : rien, ça joue, ou mis en pause avec le bouton.
+#[derive(Default, Clone, Copy, PartialEq, Serialize)]
+enum Sound {
+    #[default]
+    #[serde(rename = "")]
+    None,
+    #[serde(rename = "on")]
+    On,
+    #[serde(rename = "off")]
+    Off,
+}
 
 #[derive(Default, Clone, Serialize)]
 struct Tab {
     id: u64,
+    /// Rien n'est gardé : cookies et données disparaissent avec le dernier onglet privé.
+    private: bool,
+    sound: Sound,
+    /// Les cadres de la page, où peuvent aussi se trouver des vidéos.
+    #[serde(skip)]
+    frames: Vec<ICoreWebView2Frame2>,
     /// Vide : la page d'accueil, dessinée par l'appli.
     url: String,
     title: String,
@@ -77,6 +97,8 @@ struct Browser {
     layout: Layout,
     /// Une page a demandé le plein écran (une vidéo, par exemple).
     full: bool,
+    /// L'onglet dont la vidéo est dans le mini-lecteur, et si elle le remplit déjà.
+    mini: Option<(u64, bool)>,
     closed: Vec<String>,
     told: Option<Instant>,
     /// Les liens cliqués ailleurs dans Windows avant que l'interface soit prête. Vide ensuite.
@@ -103,7 +125,11 @@ fn view(id: u64) -> Option<ICoreWebView2Controller> {
 #[derive(Deserialize)]
 #[serde(tag = "do", rename_all = "camelCase")]
 pub enum Action {
-    New,
+    New { private: bool },
+    /// Le bouton son : met en pause ce qui joue, ou le relance.
+    Sound { id: u64 },
+    /// La vidéo de l'onglet ouvert part dans le mini-lecteur.
+    Mini,
     /// Rouvre le dernier onglet fermé.
     Reopen,
     Close { id: u64 },
@@ -132,7 +158,7 @@ pub enum Action {
     /// Est-on le navigateur par défaut ? `ask` ouvre le choix de Windows.
     Default { ask: bool },
     /// Le bouclier : allumé ou non, et les sites où il est coupé.
-    Shield { on: bool, allowed: Vec<String> },
+    Shield { on: bool, cookies: bool, allowed: Vec<String> },
     State,
 }
 #[derive(Deserialize)]
@@ -143,7 +169,7 @@ pub struct Saved {
 }
 
 pub fn setup(window: &WebviewWindow) -> tauri::Result<()> {
-    with(|b| add(b, String::new()));
+    with(|b| add(b, String::new(), false));
     let app = window.app_handle().clone();
     window.with_webview(move |ui| {
         with(|b| b.engine = Some(ui.environment()));
@@ -162,21 +188,29 @@ pub fn setup(window: &WebviewWindow) -> tauri::Result<()> {
     Ok(())
 }
 
-fn add(b: &mut Browser, url: String) -> u64 {
+fn add(b: &mut Browser, url: String, private: bool) -> u64 {
     b.next += 1;
     let id = b.next;
     // À côté de l'onglet ouvert, comme partout.
     let at = b.tabs.iter().position(|tab| tab.id == b.active).map_or(b.tabs.len(), |at| at + 1);
-    b.tabs.insert(at, Tab { id, title: url.clone(), url, ..Tab::default() });
+    b.tabs.insert(at, Tab { id, private, title: url.clone(), url, ..Tab::default() });
     if b.active == 0 {
         b.active = id;
     }
     id
 }
 
-fn tell(app: &AppHandle) {
-    let state = with(|b| serde_json::json!({ "tabs": b.tabs, "active": b.active, "full": b.full }));
+pub fn tell(app: &AppHandle) {
+    let (state, mini) = with(|b| {
+        let mini = b.mini.map(|(id, _)| id);
+        let state = serde_json::json!({ "tabs": b.tabs, "active": b.active, "full": b.full, "mini": mini });
+        let tab = b.tabs.iter().find(|tab| Some(tab.id) == mini);
+        (state, tab.map(|tab| serde_json::json!({ "title": tab.title, "sound": tab.sound })))
+    });
     let _ = app.emit_to("main", "tabs", state);
+    if let Some(mini) = mini {
+        let _ = app.emit_to("mini", "mini", mini);
+    }
 }
 
 pub fn act(app: &AppHandle, action: Action) {
@@ -184,13 +218,21 @@ pub fn act(app: &AppHandle, action: Action) {
     let restored = matches!(action, Action::Restore { .. });
     let page = || view(active).and_then(|view| unsafe { view.CoreWebView2() }.ok());
     match action {
-        Action::New => {
-            let id = with(|b| add(b, String::new()));
+        Action::Sound { id } => {
+            sound(app, id);
+            return;
+        }
+        Action::Mini => {
+            mini_start(app, active);
+            return;
+        }
+        Action::New { private } => {
+            let id = with(|b| add(b, String::new(), private));
             show(app, id);
         }
         Action::Reopen => {
             if let Some(url) = with(|b| b.closed.pop()) {
-                let id = with(|b| add(b, url));
+                let id = with(|b| add(b, url, false));
                 show(app, id);
             }
         }
@@ -212,10 +254,11 @@ pub fn act(app: &AppHandle, action: Action) {
             }
         }
         Action::Home => {
+            mini_drop(app, active);
             let old = with(|b| {
                 let tab = b.tabs.iter_mut().find(|tab| tab.id == active)?;
-                let id = tab.id;
-                std::mem::replace(tab, Tab { id, ..Tab::default() }).view
+                let (id, private) = (tab.id, tab.private);
+                std::mem::replace(tab, Tab { id, private, ..Tab::default() }).view
             });
             if let Some(old) = old {
                 drop_view(active, old);
@@ -271,7 +314,7 @@ pub fn act(app: &AppHandle, action: Action) {
         }
         Action::Passwords { on } => {
             with(|b| b.passwords = on);
-            let views: Vec<_> = with(|b| b.tabs.iter().filter_map(|tab| tab.view.clone()).collect());
+            let views: Vec<_> = with(|b| b.tabs.iter().filter(|tab| !tab.private).filter_map(|tab| tab.view.clone()).collect());
             for view in views {
                 if let Ok(page) = unsafe { view.CoreWebView2() } {
                     let _ = keep_passwords(&page, on);
@@ -293,8 +336,8 @@ pub fn act(app: &AppHandle, action: Action) {
             system::tell(app);
             return;
         }
-        Action::Shield { on, allowed } => {
-            shield::set(on, allowed);
+        Action::Shield { on, cookies, allowed } => {
+            shield::set(on, cookies, allowed);
             let ids: Vec<_> = with(|b| b.tabs.iter().map(|tab| tab.id).collect());
             for id in ids {
                 edit(id, |tab| tab.hiding.0.clear());
@@ -333,13 +376,203 @@ pub fn outside(app: &AppHandle, args: Vec<String>, front: bool) {
 fn open(app: &AppHandle, url: String) {
     let _ = app.emit_to("main", "outside", ());
     full(app, false);
-    let (active, empty) = with(|b| (b.active, b.tabs.iter().any(|tab| tab.id == b.active && tab.url.is_empty())));
+    let (active, empty) = with(|b| (b.active, b.tabs.iter().any(|tab| tab.id == b.active && tab.url.is_empty() && !tab.private)));
     if empty {
         go(app, active, &url);
         tell(app);
     } else {
-        let id = with(|b| add(b, url));
+        let id = with(|b| add(b, url, false));
         show(app, id);
+    }
+}
+
+fn run(page: &ICoreWebView2, script: &str) {
+    let nothing = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+    let _ = unsafe { page.ExecuteScript(&HSTRING::from(script), &nothing) };
+}
+/// Comme un vrai clic : certaines choses, comme remplir l'écran, sont refusées sans ça.
+fn run_clicked(page: &ICoreWebView2, script: &str) {
+    let ask = serde_json::json!({ "expression": script, "userGesture": true }).to_string();
+    let nothing = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+    let _ = unsafe { page.CallDevToolsProtocolMethod(w!("Runtime.evaluate"), &HSTRING::from(ask), &nothing) };
+}
+
+const PAUSE: &str = "for(const one of document.querySelectorAll('video,audio'))if(!one.paused){one.dataset.palabre='';one.pause()}";
+const PLAY: &str = "(()=>{let all=[...document.querySelectorAll('[data-palabre]')];\
+    for(const one of all){delete one.dataset.palabre;one.play().catch(()=>{})}})()";
+
+fn playing(page: &ICoreWebView2) -> bool {
+    let mut on = BOOL::default();
+    page.cast::<ICoreWebView2_8>().is_ok_and(|page| unsafe { page.IsDocumentPlayingAudio(&mut on) }.is_ok()) && on.as_bool()
+}
+fn mute(page: &ICoreWebView2, on: bool) {
+    if let Ok(page) = page.cast::<ICoreWebView2_8>() {
+        let _ = unsafe { page.SetIsMuted(on) };
+    }
+}
+
+/// Met en pause tout ce qui joue dans l'onglet, ou le relance.
+fn sound(app: &AppHandle, id: u64) {
+    let Some(page) = view(id).and_then(|view| unsafe { view.CoreWebView2() }.ok()) else { return };
+    let found = with(|b| {
+        let tab = b.tabs.iter_mut().find(|tab| tab.id == id)?;
+        let pause = tab.sound != Sound::Off;
+        tab.sound = if pause { Sound::Off } else { Sound::On };
+        Some((pause, tab.frames.clone()))
+    });
+    let Some((pause, frames)) = found else { return };
+    if !pause {
+        mute(&page, false);
+        // L'onglet s'est peut-être endormi entre-temps.
+        if let Ok(page) = page.cast::<ICoreWebView2_3>() {
+            let _ = unsafe { page.Resume() };
+        }
+    }
+    let script = if pause { PAUSE } else { PLAY };
+    run(&page, script);
+    for frame in frames {
+        let nothing = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+        let _ = unsafe { frame.ExecuteScript(&HSTRING::from(script), &nothing) };
+    }
+    tell(app);
+    // Un lecteur trop bien caché pour être mis en pause : au moins, on ne l'entend plus.
+    if pause {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(3));
+            let _ = app.run_on_main_thread(move || {
+                let off = with(|b| b.tabs.iter().any(|tab| tab.id == id && tab.sound == Sound::Off));
+                if off
+                    && let Some(page) = view(id).and_then(|view| unsafe { view.CoreWebView2() }.ok())
+                    && playing(&page)
+                {
+                    mute(&page, true);
+                }
+            });
+        });
+    }
+}
+
+/// La plus grande vidéo de la page.
+const VIDEO: &str = "[...document.querySelectorAll('video')].filter(one=>one.readyState>0)\
+    .sort((a,b)=>b.offsetWidth*b.offsetHeight-a.offsetWidth*a.offsetHeight)\
+    .sort((a,b)=>a.paused-b.paused)[0]";
+
+fn mini_start(app: &AppHandle, id: u64) {
+    if with(|b| b.mini.is_some_and(|(tab, _)| tab == id)) {
+        return mini_end(app, true);
+    }
+    mini_end(app, false);
+    let Some(page) = view(id).and_then(|view| unsafe { view.CoreWebView2() }.ok()) else { return };
+    full(app, false);
+    let me = app.clone();
+    let done = ExecuteScriptCompletedHandler::create(Box::new(move |_, size| {
+        match serde_json::from_str::<Option<(f64, f64)>>(&size) {
+            Ok(Some((wide, high))) => mini::open(&me, id, wide, high),
+            _ => _ = me.emit_to("main", "noVideo", ()),
+        }
+        Ok(())
+    }));
+    let script = format!("(()=>{{const one={VIDEO};return one?[one.videoWidth,one.videoHeight]:null}})()");
+    let _ = unsafe { page.ExecuteScript(&HSTRING::from(script), &done) };
+}
+
+/// La fenêtre est prête : la page y passe, et la vidéo la remplit.
+pub fn mini_ready(app: &AppHandle, id: u64, made: bool) {
+    let parent = mini::window(app).and_then(|window| window.hwnd().ok()).map(|window| HWND(window.0));
+    let (Some(parent), Some(view), true) = (parent, view(id), made) else {
+        if let Some(window) = mini::window(app) {
+            let _ = window.destroy();
+        }
+        return;
+    };
+    with(|b| b.mini = Some((id, false)));
+    let moved = unsafe { view.SetParentWindow(parent).and_then(|()| view.SetIsVisible(true)).and_then(|()| view.CoreWebView2()) };
+    let Ok(page) = moved else { return mini_end(app, true) };
+    mini_place(app);
+    place(app);
+    tell(app);
+    run_clicked(&page, &format!("{VIDEO}?.requestFullscreen()"));
+    // Le site a refusé : mieux vaut tout remettre en place qu'une page minuscule.
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(2500));
+        let _ = app.clone().run_on_main_thread(move || {
+            if with(|b| b.mini == Some((id, false))) {
+                mini_end(&app, true);
+                let _ = app.emit_to("main", "noVideo", ());
+            }
+        });
+    });
+}
+
+pub fn mini_place(app: &AppHandle) {
+    let Some(view) = with(|b| b.mini).and_then(|(id, _)| view(id)) else { return };
+    let Some(window) = mini::window(app) else { return };
+    let (Ok(size), Ok(scale)) = (window.inner_size(), window.scale_factor()) else { return };
+    let px = |value: f64| (value * scale).round() as i32;
+    let area = RECT {
+        left: px(mini::EDGE),
+        top: px(mini::EDGE),
+        right: size.width as i32 - px(mini::EDGE),
+        bottom: size.height as i32 - px(mini::STRIP),
+    };
+    if let Ok(parent) = window.hwnd() {
+        behind(HWND(parent.0));
+    }
+    if area.right > area.left && area.bottom > area.top {
+        let _ = unsafe { view.SetBounds(area) };
+        let _ = unsafe { view.NotifyParentWindowPositionChanged() };
+    }
+}
+pub fn mini_toggle(app: &AppHandle) {
+    if let Some((id, _)) = with(|b| b.mini) {
+        sound(app, id);
+    }
+}
+/// La page revient dans son onglet. `show` : on y va ; sinon la vidéo se met en pause.
+pub fn mini_end(app: &AppHandle, show_it: bool) {
+    let Some((id, _)) = with(|b| b.mini) else { return };
+    let on = with(|b| b.tabs.iter().any(|tab| tab.id == id && tab.sound != Sound::Off));
+    if !show_it && on {
+        sound(app, id);
+    }
+    mini_drop(app, id);
+    if show_it {
+        show(app, id);
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+            focus();
+        }
+    }
+    place(app);
+    tell(app);
+}
+/// Sort la page du mini-lecteur, puis ferme sa fenêtre.
+fn mini_drop(app: &AppHandle, id: u64) {
+    if with(|b| b.mini.take_if(|(tab, _)| *tab == id)).is_none() {
+        return;
+    }
+    if let (Some(view), Some(parent)) = (view(id), app.get_webview_window("main").and_then(|window| window.hwnd().ok())) {
+        unsafe {
+            let _ = view.SetIsVisible(false);
+            let _ = view.SetParentWindow(HWND(parent.0));
+            if let Ok(page) = view.CoreWebView2() {
+                run(&page, "document.fullscreenElement&&document.exitFullscreen()");
+            }
+        }
+    }
+    if let Some(window) = mini::window(app) {
+        let _ = window.destroy();
+    }
+}
+/// L'interface d'une fenêtre reste derrière : sans ça, elle recouvre les pages.
+fn behind(parent: HWND) {
+    unsafe {
+        if let Ok(ui) = FindWindowExW(Some(parent), None, w!("WRY_WEBVIEW"), None) {
+            let _ = SetWindowPos(ui, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
     }
 }
 
@@ -389,7 +622,7 @@ fn forget_passwords(app: &AppHandle) -> Result<()> {
             profile.ClearBrowsingData(COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE, &done)
         }
     }
-    if let Some(view) = with(|b| b.tabs.iter().find_map(|tab| tab.view.clone())) {
+    if let Some(view) = with(|b| b.tabs.iter().filter(|tab| !tab.private).find_map(|tab| tab.view.clone())) {
         return clear(app.clone(), view, false);
     }
     let window = app.get_webview_window("main").ok_or(E_POINTER)?;
@@ -400,7 +633,7 @@ fn forget_passwords(app: &AppHandle) -> Result<()> {
         unsafe { view.SetIsVisible(false)? };
         clear(me, view, true)
     }));
-    new_view(HWND(window.hwnd().map_err(|_| E_POINTER)?.0), &done)
+    new_view(HWND(window.hwnd().map_err(|_| E_POINTER)?.0), false, &done)
 }
 
 /// Place le script anti-pubs de YouTube dans l'onglet, ou l'enlève si le bouclier y est coupé.
@@ -478,6 +711,8 @@ pub fn focus() {
 }
 
 fn show(app: &AppHandle, id: u64) {
+    // Revenir à l'onglet d'une vidéo la ramène avec.
+    mini_drop(app, id);
     let sleeping = with(|b| {
         let tab = b.tabs.iter().find(|tab| tab.id == id)?;
         b.active = id;
@@ -497,17 +732,18 @@ fn show(app: &AppHandle, id: u64) {
 }
 
 fn close(app: &AppHandle, id: u64) {
+    mini_drop(app, id);
     let (old, next) = with(|b| {
         let Some(at) = b.tabs.iter().position(|tab| tab.id == id) else { return (None, None) };
         let old = b.tabs.remove(at);
-        if !old.url.is_empty() {
+        if !old.url.is_empty() && !old.private {
             b.closed.push(old.url.clone());
             if b.closed.len() > 20 {
                 b.closed.remove(0);
             }
         }
         if b.tabs.is_empty() {
-            add(b, String::new());
+            add(b, String::new(), false);
         }
         let next = (b.active == id).then(|| b.tabs[at.min(b.tabs.len() - 1)].id);
         (old.view, next)
@@ -538,15 +774,15 @@ pub fn place(app: &AppHandle) {
         right: size.width as i32 - edge(layout.side),
         bottom: size.height as i32 - edge(layout.bottom),
     };
-    // L'interface reste derrière : sans ça, elle recouvre les pages.
     if let Ok(parent) = window.hwnd() {
-        unsafe {
-            if let Ok(ui) = FindWindowExW(Some(HWND(parent.0)), None, w!("WRY_WEBVIEW"), None) {
-                let _ = SetWindowPos(ui, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            }
-        }
+        behind(HWND(parent.0));
     }
+    let mini = with(|b| b.mini.map(|(id, _)| id));
     for (id, view, drawn) in tabs {
+        if Some(id) == mini {
+            edit(id, |tab| tab.hidden_since = None);
+            continue;
+        }
         let on = id == active && drawn && !small && (layout.visible || full);
         unsafe {
             if on && area.right > area.left && area.bottom > area.top {
@@ -645,14 +881,15 @@ fn try_create(app: &AppHandle, id: u64, asked: Option<Asked>) -> Result<()> {
         tell(&app);
         Ok(())
     }));
-    new_view(hwnd, &done)
+    new_view(hwnd, with(|b| b.tabs.iter().any(|tab| tab.id == id && tab.private)), &done)
 }
-fn new_view(hwnd: HWND, done: &ICoreWebView2CreateCoreWebView2ControllerCompletedHandler) -> Result<()> {
+fn new_view(hwnd: HWND, private: bool, done: &ICoreWebView2CreateCoreWebView2ControllerCompletedHandler) -> Result<()> {
     let engine: ICoreWebView2Environment10 = with(|b| b.engine.clone()).ok_or(E_POINTER)?.cast()?;
     unsafe {
         let options = engine.CreateCoreWebView2ControllerOptions()?;
         // Cookies et données des sites à part de ceux de l'appli.
         options.SetProfileName(&HSTRING::from("web"))?;
+        options.SetIsInPrivateModeEnabled(private)?;
         engine.CreateCoreWebView2ControllerWithOptions(hwnd, &options, done)
     }
 }
@@ -669,7 +906,39 @@ fn prepare(app: &AppHandle, id: u64, view: &ICoreWebView2Controller, page: &ICor
         // Les pages ne peuvent pas parler à l'appli.
         settings.SetIsWebMessageEnabled(false)?;
         settings.SetAreHostObjectsAllowed(false)?;
-        keep_passwords(page, with(|b| b.passwords))?;
+        let private = with(|b| b.tabs.iter().any(|tab| tab.id == id && tab.private));
+        keep_passwords(page, !private && with(|b| b.passwords))?;
+        inject(page, BACKGROUND, |_| ());
+        page.cast::<ICoreWebView2_4>()?.add_FrameCreated(
+            &FrameCreatedEventHandler::create(Box::new(move |_, args| {
+                let Some(frame) = args.and_then(|args| args.Frame().ok()?.cast::<ICoreWebView2Frame2>().ok()) else { return Ok(()) };
+                edit(id, |tab| {
+                    tab.frames.retain(|frame| {
+                        let mut gone = BOOL::default();
+                        frame.IsDestroyed(&mut gone).is_ok() && !gone.as_bool()
+                    });
+                    tab.frames.push(frame);
+                });
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        let me = app.clone();
+        page.cast::<ICoreWebView2_8>()?.add_IsDocumentPlayingAudioChanged(
+            &IsDocumentPlayingAudioChangedEventHandler::create(Box::new(move |page, _| {
+                let on = page.is_some_and(|page| playing(&page));
+                edit(id, |tab| {
+                    tab.sound = match (on, tab.sound) {
+                        (true, _) => Sound::On,
+                        (false, Sound::On) => Sound::None,
+                        (false, other) => other,
+                    }
+                });
+                tell(&me);
+                Ok(())
+            })),
+            &mut token,
+        )?;
         if let Some(find) = finder(page) {
             let me = app.clone();
             find.add_MatchCountChanged(&FindMatchCountChangedEventHandler::create(Box::new(move |find, _| {
@@ -697,7 +966,7 @@ fn prepare(app: &AppHandle, id: u64, view: &ICoreWebView2Controller, page: &ICor
         }));
         view.add_GotFocus(&moved, &mut token)?;
         view.add_LostFocus(&moved, &mut token)?;
-        downloads::watch(app, id, page)?;
+        downloads::watch(app, id, private, page)?;
         // Chaque requête de la page passe par le bouclier.
         let me = app.clone();
         page.cast::<ICoreWebView2_22>()?.AddWebResourceRequestedFilterWithRequestSourceKinds(
@@ -759,6 +1028,9 @@ fn prepare(app: &AppHandle, id: u64, view: &ICoreWebView2Controller, page: &ICor
                 edit(id, |tab| {
                     tab.going = url.clone();
                     tab.blocked = 0;
+                    if tab.sound == Sound::Off {
+                        tab.sound = Sound::None;
+                    }
                     tab.loading = true;
                     if tab.title.is_empty() {
                         tab.title = url;
@@ -868,8 +1140,17 @@ fn prepare(app: &AppHandle, id: u64, view: &ICoreWebView2Controller, page: &ICor
                 let Some(page) = page else { return Ok(()) };
                 let mut on = BOOL::default();
                 page.ContainsFullScreenElement(&mut on)?;
-                if with(|b| b.active == id) {
-                    full(&me, on.as_bool());
+                match with(|b| b.mini) {
+                    // La vidéo remplit le mini-lecteur ; si elle en sort (Échap), elle revient dans son onglet.
+                    Some((tab, was)) if tab == id => {
+                        if on.as_bool() {
+                            with(|b| b.mini = Some((id, true)));
+                        } else if was {
+                            later(&me, |app| mini_end(app, true));
+                        }
+                    }
+                    _ if with(|b| b.active == id) => full(&me, on.as_bool()),
+                    _ => {}
                 }
                 Ok(())
             })),
@@ -898,7 +1179,8 @@ fn prepare(app: &AppHandle, id: u64, view: &ICoreWebView2Controller, page: &ICor
                 let behind = GetKeyState(VK_CONTROL.0.into()) < 0;
                 let asked = Asked(args.clone(), args.GetDeferral()?);
                 let new = with(|b| {
-                    let new = add(b, if url.is_empty() { "about:blank".into() } else { url });
+                    let private = b.tabs.iter().any(|tab| tab.id == id && tab.private);
+                    let new = add(b, if url.is_empty() { "about:blank".into() } else { url }, private);
                     b.tabs.iter_mut().filter(|tab| tab.id == new).for_each(|tab| tab.asked = true);
                     if !behind {
                         b.active = new;
@@ -950,6 +1232,7 @@ fn prepare(app: &AppHandle, id: u64, view: &ICoreWebView2Controller, page: &ICor
                     (false, 0x7A) => "F11".into(),
                     (false, 0x72) => "F3".into(),
                     (true, 0x09) => "Tab".into(),
+                    (true, 0x4E) if shift => "n".into(),
                     (true, 0x31..=0x39 | 0x44 | 0x46 | 0x47 | 0x4A | 0x4C | 0x54 | 0x57) => {
                         char::from(key as u8).to_ascii_lowercase().to_string()
                     }
@@ -967,7 +1250,7 @@ fn prepare(app: &AppHandle, id: u64, view: &ICoreWebView2Controller, page: &ICor
 /// Cherche dans la page les emplacements de pub aux noms connus, et les cache.
 fn hide_named(page: &ICoreWebView2) {
     let url = read(|text| unsafe { page.Source(text) });
-    if !url.starts_with("http") || !shield::active(&url) {
+    if !url.starts_with("http") || !shield::any(&url) {
         return;
     }
     let me = page.clone();

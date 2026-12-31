@@ -1,6 +1,7 @@
 mod address;
 mod downloads;
 mod ideas;
+mod mini;
 mod panel;
 mod shield;
 mod system;
@@ -39,7 +40,7 @@ pub fn run() {
             tabs::outside(app.handle(), std::env::args().collect(), false);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![browse, focus_ui, ideas::ideas, panel::panel])
+        .invoke_handler(tauri::generate_handler![browse, focus_ui, ideas::ideas, mini::mini, panel::panel])
         .on_window_event(|window, event| {
             let app = window.app_handle();
             match (window.label(), event) {
@@ -52,6 +53,14 @@ pub fn run() {
                 ("popup", WindowEvent::Focused(false)) => {
                     panel::close(app);
                     panel::check_active(app);
+                }
+                // Fermer la fenêtre sans en sortir la page la détruirait : on la ramène d'abord.
+                ("mini", WindowEvent::CloseRequested { api, .. }) => {
+                    api.prevent_close();
+                    tabs::mini_end(app, false);
+                }
+                ("mini", WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Moved(_)) => {
+                    tabs::mini_place(app);
                 }
                 ("main", WindowEvent::Destroyed) => app.exit(0),
                 _ => {}

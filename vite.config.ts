@@ -10,8 +10,8 @@ export default defineConfig(() => ({
   //
   // 1. prevent Vite from obscuring rust errors
   clearScreen: false,
-  // L'interface, et la petite fenêtre des menus
-  build: { rollupOptions: { input: ["index.html", "popup.html"] } },
+  // L'interface, la petite fenêtre des menus et le mini-lecteur
+  build: { rollupOptions: { input: ["index.html", "popup.html", "mini.html"] } },
   // 2. tauri expects a fixed port, fail if that port is not available
   server: {
     port: 1420,

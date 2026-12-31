@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "mini",
+  "description": "Le mini-lecteur : écouter l'appli et déplacer sa fenêtre",
+  "windows": ["mini"],
+  "permissions": ["core:event:default", "core:window:allow-start-dragging"]
+}

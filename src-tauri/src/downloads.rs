@@ -43,6 +43,9 @@ struct Download {
     /// Zéro ou moins : le site n'a pas dit la taille.
     total: i64,
     state: State,
+    /// Pris dans un onglet privé : la liste l'oublie à la fermeture de Palabre.
+    #[serde(skip)]
+    private: bool,
     #[serde(skip)]
     tab: u64,
     #[serde(skip)]
@@ -73,7 +76,7 @@ pub fn setup(app: &AppHandle) {
     });
 }
 fn save(app: &AppHandle) {
-    let done: Vec<_> = DOWNLOADS.with_borrow(|d| d.list.iter().filter(|one| one.work.is_none()).cloned().collect());
+    let done: Vec<_> = DOWNLOADS.with_borrow(|d| d.list.iter().filter(|one| one.work.is_none() && !one.private).cloned().collect());
     if let (Some(file), Ok(text)) = (saved(app), serde_json::to_vec(&done)) {
         let _ = fs::write(file, text);
     }
@@ -102,7 +105,7 @@ pub fn tell(app: &AppHandle) {
     }
 }
 
-pub fn watch(app: &AppHandle, tab: u64, page: &ICoreWebView2) -> Result<()> {
+pub fn watch(app: &AppHandle, tab: u64, private: bool, page: &ICoreWebView2) -> Result<()> {
     let app = app.clone();
     let mut token = 0;
     unsafe {
@@ -116,7 +119,7 @@ pub fn watch(app: &AppHandle, tab: u64, page: &ICoreWebView2) -> Result<()> {
                 work.TotalBytesToReceive(&mut total)?;
                 let id = DOWNLOADS.with_borrow_mut(|d| {
                     d.next += 1;
-                    let one = Download { id: d.next, name, path, total, tab, work: Some(work.clone()), ..Default::default() };
+                    let one = Download { id: d.next, name, path, total, tab, private, work: Some(work.clone()), ..Default::default() };
                     d.list.insert(0, one);
                     d.list.truncate(KEPT);
                     d.next

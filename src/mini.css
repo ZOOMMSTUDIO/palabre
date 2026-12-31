@@ -1,0 +1,18 @@
+/* Le mini-lecteur : la vidéo, et une bande de boutons dessous (46 px, STRIP dans mini.rs) */
+:root { --spring: cubic-bezier(0.22, 1.4, 0.36, 1); color-scheme: dark; color: #ededf0; font: 12.5px "Segoe UI Variable Text", "Segoe UI", sans-serif; }
+* { box-sizing: border-box; margin: 0; }
+html, body { height: 100%; overflow: hidden; user-select: none; }
+body { display: flex; align-items: flex-end; background: linear-gradient(160deg, #232327, #18181b); }
+.strip { display: flex; align-items: center; gap: 2px; width: 100%; height: 46px; padding: 0 8px; animation: in 0.5s var(--spring) backwards; }
+.title { flex: 1; min-width: 0; padding: 0 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #c9c9d0; }
+button { flex: none; display: grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 50%; background: none; color: inherit; transition: background 0.2s, transform 0.3s var(--spring); }
+button:hover { background: rgb(255 255 255 / 0.14); }
+button:active { transform: scale(0.84); }
+button:focus-visible { outline: 2px solid #d8d8de; outline-offset: -2px; }
+#toggle { background: #e2e2e7; color: #17171a; }
+#toggle:hover { background: #fff; }
+.close:hover { background: #c93a3a; }
+svg { width: 18px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+.play, .paused .pause { display: none; }
+.paused .play { display: block; }
+@keyframes in { from { opacity: 0; transform: translateY(14px); } }

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="stylesheet" href="/src/mini.css" />
+    <title>Palabre, mini-lecteur</title>
+    <script type="module" src="/src/mini.ts"></script>
+  </head>
+  <body data-tauri-drag-region>
+    <!-- La vidéo se pose au-dessus de la bande -->
+    <div class="strip" data-tauri-drag-region>
+      <button id="toggle" type="button" aria-label="Pause" title="Pause">
+        <svg class="pause" viewBox="0 0 24 24"><path d="M9 6.500v11M15 6.500v11" /></svg>
+        <svg class="play" viewBox="0 0 24 24"><path d="M8.500 6l9 6-9 6z" /></svg>
+      </button>
+      <span id="title" class="title" data-tauri-drag-region></span>
+      <button id="back" type="button" aria-label="Ramener dans l'onglet" title="Ramener dans l'onglet">
+        <svg viewBox="0 0 24 24"><path d="M10 5H5v14h14v-5M19 5l-8 8M11 8.500V13h4.500" /></svg>
+      </button>
+      <button id="close" class="close" type="button" aria-label="Fermer et mettre en pause" title="Fermer et mettre en pause">
+        <svg viewBox="0 0 24 24"><path d="M7.500 7.500l9 9M16.500 7.500l-9 9" /></svg>
+      </button>
+    </div>
+  </body>
+</html>
